@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "arch.novoicedays",
+  "name": "NovoiceDays",
+  "version": "1.0.0",
+  "author": "arch",
+  "description": "Private, local-first system-wide dictation with push-to-talk, voice commands, phrase hints, and optional AI polishing",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "NovoiceDays",
+    "description": "System-wide push-to-talk dictation",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
