@@ -35,7 +35,7 @@ Flickable {
   function sttModelOptionsFor(provider) {
     var map = modelsCatalog && modelsCatalog.stt ? modelsCatalog.stt : null
     if (map && map[provider]) return map[provider]
-    return [{ value: "voxtral-mini-latest", label: "Voxtral Mini (Fastest)" }]
+    return [{ value: "voxtral-mini-transcribe-3", label: "Voxtral Mini Transcribe 3" }]
   }
 
   function polishModelOptionsFor(provider) {

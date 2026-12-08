@@ -36,7 +36,7 @@ BarWidget {
   property var cfg: ({
     setup_completed: false,
     stt_provider: "mistral",
-    stt_model: "voxtral-mini-latest",
+    stt_model: "voxtral-mini-transcribe-3",
     polish_provider: "none",
     polish_model: "none",
     polish_preset: "clean",
@@ -65,8 +65,7 @@ BarWidget {
   property var modelsCatalog: ({
     stt: {
       mistral: [
-        { value: "voxtral-mini-latest", label: "Voxtral Mini (Fastest)" },
-        { value: "voxtral-small-latest", label: "Voxtral Small" }
+        { value: "voxtral-mini-transcribe-3", label: "Voxtral Mini Transcribe 3" }
       ],
       deepgram: [
         { value: "nova-3", label: "Nova-3" },
@@ -172,9 +171,17 @@ BarWidget {
     return [{ value: "none", label: strings.t("provider.none") }]
   }
 
+  // A refresh that arrives mid-read is queued, not dropped: the state can change
+  // while a read runs (stop writes "transcribing" ~100 ms after the recorder dies).
+  property bool statusRefreshPending: false
+
   function refreshStatus() {
     isPrimaryInstance = computeIsPrimary()
-    if (statusProc.running) return
+    if (statusProc.running) {
+      statusRefreshPending = true
+      return
+    }
+    statusRefreshPending = false
     statusProc.command = ["python3", root.scriptPath, "status"]
     statusProc.running = true
   }
@@ -298,6 +305,7 @@ BarWidget {
   // Fast status reader
   Process {
     id: statusProc
+    onExited: if (root.statusRefreshPending) root.refreshStatus()
     stdout: StdioCollector {
       onStreamFinished: {
         try {
@@ -490,8 +498,6 @@ BarWidget {
     barSize: root.barSize
     isPrimaryInstance: root.isPrimaryInstance
     dictationStatus: root.dictationStatus
-    stageProvider: root.stageProvider
-    polishPreset: root.polishPreset
     deliveryMethod: root.deliveryMethod
     errorMessage: root.errorMessage
     micLevel: root.micLevel

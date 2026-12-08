@@ -25,7 +25,7 @@ Hold your shortcut, speak, release, and your words appear directly in whatever a
 - **Calm, non-distracting floating pill**: Low-profile, bar-edge-aware `OverlayWindow` pill (`WlrKeyboardFocus.None`) with real-time RMS-reactive waveform metering, muted-mic detection, traveling dots while transcribing, breathing sparkle while polishing, and brief `Typed` / `Copied` or error confirmations.
 - **Custom `AV` bar monogram**: Compact geometric `AV` icon in your active Omarchy theme's accent color (`Commons.Color.accent`), with a subtle polish-active indicator dot and setup badge. Supports horizontal and vertical bars as well as multi-monitor setups.
 - **Low-latency Speech-to-Text**:
-  - **Mistral**: `voxtral-mini-latest` (default), `voxtral-small-latest`
+  - **Mistral**: `voxtral-mini-transcribe-3`
   - **Deepgram**: `nova-3`, `nova-2`
 - **Quick AI Polishing & Presets**:
   - Switch providers (`Off`, `DeepSeek`, `Anthropic`) and prompt presets (`Clean`, `Concise`, `Email`, `Code`) directly from the always-visible strip at the top of the popup.

@@ -1,3 +1,4 @@
+import fcntl
 import io
 import json
 import os
@@ -91,6 +92,68 @@ class NovoiceDaysTests(unittest.TestCase):
             "I use Omarchy with Quickshell, C++, .NET, example.net, and NovoiceDays",
         )
 
+    def test_hints_force_nodaysidle_spelling(self):
+        hints = ["nodaysidle", "No Days Idle -> nodaysidle", "no-days-idle -> nodaysidle"]
+        out = novoicedays.apply_hints(
+            "NoDaysIdle ships, No Days Idle again, no-days-idle, Nodaysidle.",
+            hints,
+        )
+        self.assertEqual(out, "nodaysidle ships, nodaysidle again, nodaysidle, nodaysidle.")
+        # Voxtral has returned "No Day's Idle"; both apostrophe forms must map too.
+        hints += ["No Day's Idle -> nodaysidle", "No Day\u2019s Idle -> nodaysidle"]
+        out = novoicedays.apply_hints("Open the No Day's Idle vault, the No Day\u2019s Idle repo.", hints)
+        self.assertEqual(out, "Open the nodaysidle vault, the nodaysidle repo.")
+
+    def test_bias_terms_take_targets_and_dedupe(self):
+        hints = ["Omarchy", "No Days Idle -> nodaysidle", "nodaysidle", "omarchy", "  ", "x -> "]
+        self.assertEqual(novoicedays.bias_terms(hints), ["Omarchy", "nodaysidle"])
+
+    def test_mistral_sends_context_bias_per_term(self):
+        captured: list[bytes] = []
+
+        def fake_http(url: str, headers: dict[str, str], body: bytes, **_kw: object) -> dict[str, object]:
+            captured.append(body)
+            return {"text": "hi"}
+
+        hints = ["Omarchy", "No Days Idle -> nodaysidle", "nodaysidle", "Arch Linux"]
+        with mock.patch.object(novoicedays, "http_json_request", side_effect=fake_http):
+            self.assertEqual(
+                novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto", hints), "hi"
+            )
+        body = captured[0].decode("utf-8", errors="replace")
+        self.assertEqual(body.count('name="context_bias"'), 3)
+        for term in ("Omarchy", "nodaysidle", "Arch Linux"):
+            self.assertIn(f'name="context_bias"\r\n\r\n{term}\r\n', body)
+        self.assertNotIn("No Days Idle", body)
+        self.assertIn('name="model"\r\n\r\nvoxtral-mini-transcribe-3\r\n', body)
+
+    def test_mistral_retries_without_context_bias_when_rejected(self):
+        bodies: list[bytes] = []
+
+        def fake_http(url: str, headers: dict[str, str], body: bytes, **_kw: object) -> dict[str, object]:
+            bodies.append(body)
+            if len(bodies) == 1:
+                raise novoicedays.APIError("HTTP 400: invalid_request_prompt_too_long", "network")
+            return {"text": "ok"}
+
+        with (
+            mock.patch.object(novoicedays, "http_json_request", side_effect=fake_http),
+            mock.patch.object(novoicedays, "send_notification") as m_notify,
+        ):
+            out = novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto", ["Omarchy"])
+        self.assertEqual(out, "ok")
+        m_notify.assert_called_once()
+        self.assertEqual(len(bodies), 2)
+        self.assertIn(b'name="context_bias"', bodies[0])
+        self.assertNotIn(b'name="context_bias"', bodies[1])
+
+        with mock.patch.object(
+            novoicedays, "http_json_request", side_effect=novoicedays.APIError("HTTP 401: bad", "auth")
+        ) as m_http:
+            with self.assertRaises(novoicedays.APIError):
+                novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto", ["Omarchy"])
+        self.assertEqual(m_http.call_count, 1)
+
     def test_neutralize_markup(self):
         malicious = '<img src="https://example.invalid/x">hello<b>'
         safe = novoicedays.neutralize_markup(malicious)
@@ -141,14 +204,45 @@ class NovoiceDaysTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             novoicedays.ensure_private_dir(link)
 
+    def test_dead_recorder_heal_waits_for_lifecycle_owner(self):
+        # A reader (watch-level, the shell's status read) must not write "idle" while
+        # stop holds the lifecycle lock between killing the recorder and saving
+        # "transcribing": that hid the pill for the whole transcription.
+        novoicedays.save_state({"status": "recording", "started_at": 123})
+        other = os.open(novoicedays.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with mock.patch.object(novoicedays, "read_pid", return_value=None):
+                self.assertEqual(novoicedays.load_state()["status"], "recording")
+            on_disk = json.loads(novoicedays.STATE_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["status"], "recording")
+        finally:
+            fcntl.flock(other, fcntl.LOCK_UN)
+            os.close(other)
+
+        # Nobody transitioning: a dead recorder still heals to idle...
+        with mock.patch.object(novoicedays, "read_pid", return_value=None):
+            self.assertEqual(novoicedays.load_state()["status"], "idle")
+
+        # ...and the lock owner itself heals too, so start can recover a crashed recorder.
+        novoicedays.save_state({"status": "recording", "started_at": 123})
+        with novoicedays.lifecycle_lock(), mock.patch.object(novoicedays, "read_pid", return_value=None):
+            self.assertEqual(novoicedays.load_state()["status"], "idle")
+
     # --- Config & model migration ---
 
     def test_config_defaults_migration_and_validation(self):
         cfg = novoicedays.load_config()
         self.assertEqual(cfg["hotkey"], "ALT + D")
         self.assertEqual(cfg["stt_provider"], "mistral")
-        self.assertEqual(cfg["stt_model"], "voxtral-mini-latest")
+        self.assertEqual(cfg["stt_model"], "voxtral-mini-transcribe-3")
         self.assertEqual(cfg["polish_preset"], "clean")
+
+        # Every earlier Voxtral choice, including the broken voxtral-small-latest,
+        # lands on the one supported model.
+        for old in ("voxtral-mini-latest", "voxtral-small-latest", "voxtral-mini-transcribe-3-0"):
+            novoicedays.write_private_json(novoicedays.CONFIG_PATH, {"stt_provider": "mistral", "stt_model": old})
+            self.assertEqual(novoicedays.load_config()["stt_model"], "voxtral-mini-transcribe-3", old)
 
         # Legacy invalid slugs auto-migrate
         novoicedays.write_private_json(
@@ -164,7 +258,7 @@ class NovoiceDaysTests(unittest.TestCase):
             },
         )
         migrated = novoicedays.load_config()
-        self.assertEqual(migrated["stt_model"], "voxtral-mini-latest")
+        self.assertEqual(migrated["stt_model"], "voxtral-mini-transcribe-3")
         self.assertEqual(migrated["polish_model"], "claude-haiku-4-5-20251001")
         self.assertEqual(migrated["polish_preset"], "clean")
         self.assertEqual(migrated["language"], "auto")
@@ -300,7 +394,7 @@ class NovoiceDaysTests(unittest.TestCase):
         with mock.patch.object(novoicedays, "http_json_request", return_value={"results": None}):
             self.assertEqual(novoicedays.transcribe_deepgram(b"wav", "k", "nova-3", "auto", []), "")
         with mock.patch.object(novoicedays, "http_json_request", return_value={"text": None}):
-            self.assertEqual(novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-latest", "auto"), "")
+            self.assertEqual(novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto"), "")
 
         captured: dict[str, object] = {}
 
@@ -347,7 +441,7 @@ class NovoiceDaysTests(unittest.TestCase):
         novoicedays.save_config(
             {
                 "stt_provider": "mistral",
-                "stt_model": "voxtral-mini-latest",
+                "stt_model": "voxtral-mini-transcribe-3",
                 "polish_provider": "deepseek",
                 "polish_model": "deepseek-chat",
                 "polish_preset": "email",
@@ -375,6 +469,35 @@ class NovoiceDaysTests(unittest.TestCase):
         # Polish failed (missing DEEPSEEK_API_KEY), so history must record "none"
         self.assertEqual(hist[0]["polish"], "none")
         self.assertEqual(hist[0]["polish_preset"], "email")
+
+    def test_stop_and_transcribe_passes_hints_and_reapplies_after_polish(self):
+        novoicedays.save_config(
+            {
+                "stt_provider": "mistral",
+                "stt_model": "voxtral-mini-transcribe-3",
+                "polish_provider": "deepseek",
+                "polish_model": "deepseek-chat",
+                "hints": ["nodaysidle", "No Days Idle -> nodaysidle"],
+            }
+        )
+        novoicedays.ensure_private_dir(novoicedays.RUNTIME_DIR)
+        novoicedays.AUDIO_PATH.write_bytes(b"RIFF" + b"\x00" * 6000)
+
+        with (
+            mock.patch.object(
+                novoicedays,
+                "resolve_api_keys",
+                return_value={"MISTRAL_API_KEY": "m-key", "DEEPSEEK_API_KEY": "d-key"},
+            ),
+            mock.patch.object(novoicedays, "transcribe_mistral", return_value="nodaysidle rocks") as m_stt,
+            mock.patch.object(novoicedays, "polish_text", return_value="No Days Idle rocks."),
+            mock.patch.object(novoicedays, "inject_text", return_value=(True, "")),
+        ):
+            res = novoicedays.stop_and_transcribe()
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(m_stt.call_args.args[4], ["nodaysidle", "No Days Idle -> nodaysidle"])
+        self.assertEqual(res["text"], "nodaysidle rocks.")
 
     def test_resolve_api_keys_shell_sentinel_ignores_motd(self):
         fake_res = subprocess.CompletedProcess(

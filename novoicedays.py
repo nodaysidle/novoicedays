@@ -68,8 +68,7 @@ API_KEY_NAMES = (
 
 STT_MODELS: dict[str, list[dict[str, str]]] = {
     "mistral": [
-        {"value": "voxtral-mini-latest", "label": "Voxtral Mini (Fastest)"},
-        {"value": "voxtral-small-latest", "label": "Voxtral Small"},
+        {"value": "voxtral-mini-transcribe-3", "label": "Voxtral Mini Transcribe 3"},
     ],
     "deepgram": [
         {"value": "nova-3", "label": "Nova-3"},
@@ -89,8 +88,11 @@ POLISH_MODELS: dict[str, list[dict[str, str]]] = {
 }
 
 LEGACY_MODEL_MAP: dict[str, str] = {
-    "voxtral-mini-transcribe-3-0": "voxtral-mini-latest",
-    "voxtral-small-transcribe-3-0": "voxtral-small-latest",
+    # Earlier Voxtral choices: -latest rejects multi-word context_bias terms, and
+    # voxtral-small-latest is not a transcription model (HTTP 400 "Invalid model").
+    "voxtral-mini-latest": "voxtral-mini-transcribe-3",
+    "voxtral-small-latest": "voxtral-mini-transcribe-3",
+    "voxtral-mini-transcribe-3-0": "voxtral-mini-transcribe-3",
     "claude-haiku-5-5": "claude-haiku-4-5-20251001",
     "claude-sonnet-5-5": "claude-sonnet-4-5-20250929",
 }
@@ -101,7 +103,7 @@ PASTE_MODES: tuple[str, ...] = ("wtype", "clipboard")
 DEFAULT_CONFIG: dict[str, Any] = {
     "setup_completed": False,
     "stt_provider": "mistral",
-    "stt_model": "voxtral-mini-latest",
+    "stt_model": "voxtral-mini-transcribe-3",
     "polish_provider": "none",
     "polish_model": "none",
     "polish_preset": "clean",
@@ -180,16 +182,50 @@ def write_private_json(path: Path, payload: Any) -> None:
 @contextmanager
 def lifecycle_lock() -> Iterator[None]:
     """Serialize recording/transcription state transitions across CLI invocations."""
+    global _lifecycle_depth
     ensure_private_dir(RUNTIME_DIR)
     fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        _lifecycle_depth += 1
+        try:
+            yield
+        finally:
+            _lifecycle_depth -= 1
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+_lifecycle_depth = 0
+
+
+@contextmanager
+def _lifecycle_lock_if_free() -> Iterator[bool]:
+    """Yield True while holding the lifecycle lock (or if this process already owns
+    it); yield False at once if another process is mid-transition."""
+    global _lifecycle_depth
+    if _lifecycle_depth > 0:
+        yield True
+        return
+    ensure_private_dir(RUNTIME_DIR)
+    fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        _lifecycle_depth += 1
+        try:
+            yield True
+        finally:
+            _lifecycle_depth -= 1
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _clean_single_line(val: str, max_len: int = 120) -> str:
@@ -440,7 +476,7 @@ def delete_history_item(item_id: str) -> list[dict[str, Any]]:
     return items
 
 
-def load_state() -> dict[str, Any]:
+def _read_state_file() -> dict[str, Any]:
     state = dict(DEFAULT_STATE)
     if STATE_PATH.exists():
         try:
@@ -451,14 +487,30 @@ def load_state() -> dict[str, Any]:
                         state[key] = raw[key]
         except (OSError, json.JSONDecodeError):
             pass
-    # Verify recording PID is actually alive and belongs to our recorder
-    if state["status"] == "recording":
-        pid = read_pid()
-        if pid is None or not is_recorder_pid(pid):
-            state["status"] = "idle"
-            state["started_at"] = 0
-            state["stage_provider"] = ""
-            save_state(state)
+    return state
+
+
+def _recorder_alive() -> bool:
+    pid = read_pid()
+    return pid is not None and is_recorder_pid(pid)
+
+
+def load_state() -> dict[str, Any]:
+    state = _read_state_file()
+    # A "recording" state whose recorder died is stale: reset it to idle. Only do
+    # that holding the lifecycle lock, re-reading under it. If another process holds
+    # it, that is stop/cancel between killing the recorder and saving the next
+    # status; writing "idle" here would overwrite their transition.
+    if state["status"] == "recording" and not _recorder_alive():
+        with _lifecycle_lock_if_free() as owned:
+            if not owned:
+                return state
+            state = _read_state_file()
+            if state["status"] == "recording" and not _recorder_alive():
+                state["status"] = "idle"
+                state["started_at"] = 0
+                state["stage_provider"] = ""
+                save_state(state)
     return state
 
 
@@ -1037,6 +1089,18 @@ def http_json_request(
     raise last_exc or APIError("Request failed", "network")
 
 
+def bias_terms(hints: list[str]) -> list[str]:
+    """The spellings to steer STT toward: each hint's target, deduped case-insensitively."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for hint in hints or []:
+        term = _clean_single_line(str(hint).split("->", 1)[-1], max_len=MAX_HINT_CHARS)
+        if term and term.lower() not in seen:
+            seen.add(term.lower())
+            terms.append(term)
+    return terms
+
+
 def transcribe_deepgram(audio_bytes: bytes, api_key: str, model: str, language: str, hints: list[str]) -> str:
     params: list[tuple[str, str]] = [
         ("model", model or "nova-3"),
@@ -1046,7 +1110,7 @@ def transcribe_deepgram(audio_bytes: bytes, api_key: str, model: str, language: 
     if language and language != "auto":
         params.append(("language", language))
 
-    plain_terms = [h.split("->", 1)[-1].strip() for h in hints if h.strip()][:25]
+    plain_terms = bias_terms(hints)[:25]
     if plain_terms:
         param_name = "keyterm" if (model or "nova-3").startswith("nova-3") else "keywords"
         for term in plain_terms:
@@ -1072,7 +1136,24 @@ def transcribe_deepgram(audio_bytes: bytes, api_key: str, model: str, language: 
     return str(alts[0].get("transcript") or "").strip()
 
 
-def transcribe_mistral(audio_bytes: bytes, api_key: str, model: str, language: str) -> str:
+def transcribe_mistral(
+    audio_bytes: bytes, api_key: str, model: str, language: str, hints: list[str] | None = None
+) -> str:
+    terms = bias_terms(hints or [])
+    try:
+        return _mistral_transcription_request(audio_bytes, api_key, model, language, terms)
+    except APIError as exc:
+        # A long recording plus context can exceed the model's window (HTTP 400).
+        # Never lose a dictation to the wordlist: retry once without it, and say so.
+        if terms and str(exc).startswith(("HTTP 400", "HTTP 422")):
+            send_notification("NovoiceDays", f"Wordlist skipped for this dictation: {str(exc)[:120]}")
+            return _mistral_transcription_request(audio_bytes, api_key, model, language, [])
+        raise
+
+
+def _mistral_transcription_request(
+    audio_bytes: bytes, api_key: str, model: str, language: str, terms: list[str]
+) -> str:
     boundary = f"----NovoiceDays{uuid.uuid4().hex}"
     parts: list[bytes] = []
 
@@ -1082,10 +1163,12 @@ def transcribe_mistral(audio_bytes: bytes, api_key: str, model: str, language: s
             f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{safe_val}\r\n'.encode("utf-8")
         )
 
-    safe_model = LEGACY_MODEL_MAP.get(model, model) or "voxtral-mini-latest"
+    safe_model = LEGACY_MODEL_MAP.get(model, model) or "voxtral-mini-transcribe-3"
     add_field("model", safe_model)
     if language and language != "auto":
         add_field("language", language)
+    for term in terms:
+        add_field("context_bias", term)
 
     parts.append(
         f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="recording.wav"\r\n'
@@ -1369,7 +1452,7 @@ def stop_and_transcribe() -> dict[str, Any]:
     cfg = load_config()
     keys = resolve_api_keys()
     provider = cfg.get("stt_provider", "mistral")
-    model = cfg.get("stt_model", "voxtral-mini-latest")
+    model = cfg.get("stt_model", "voxtral-mini-transcribe-3")
     language = cfg.get("language", "auto")
     hints = cfg.get("hints", [])
     polish_preset = cfg.get("polish_preset", "clean")
@@ -1377,7 +1460,7 @@ def stop_and_transcribe() -> dict[str, Any]:
     # Fallback automatically if selected provider key isn't set
     if provider == "deepgram" and not keys.get("DEEPGRAM_API_KEY") and keys.get("MISTRAL_API_KEY"):
         provider = "mistral"
-        model = "voxtral-mini-latest"
+        model = "voxtral-mini-transcribe-3"
     elif provider == "mistral" and not keys.get("MISTRAL_API_KEY") and keys.get("DEEPGRAM_API_KEY"):
         provider = "deepgram"
         model = "nova-3"
@@ -1387,7 +1470,7 @@ def stop_and_transcribe() -> dict[str, Any]:
             key = keys.get("MISTRAL_API_KEY", "")
             if not key:
                 raise APIError("MISTRAL_API_KEY is not set in your shell.", "missing_key")
-            transcript = transcribe_mistral(audio_bytes, key, model, language)
+            transcript = transcribe_mistral(audio_bytes, key, model, language, hints)
         else:
             key = keys.get("DEEPGRAM_API_KEY", "")
             if not key:
@@ -1469,6 +1552,8 @@ def stop_and_transcribe() -> dict[str, Any]:
             )
         try:
             transcript = polish_text(transcript, polish_prov, polish_mod, hints, keys, preset=polish_preset)
+            # The polish model may re-spell a term (nodaysidle -> "No Days Idle"); hints win.
+            transcript = apply_hints(transcript, hints)
             polish_used = polish_prov
         except Exception as exc:
             # Never lose a transcript if polishing fails, but surface the warning honestly
