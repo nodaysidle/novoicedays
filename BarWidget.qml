@@ -302,6 +302,10 @@ BarWidget {
     function close() { root.close() }
   }
 
+  function assignIfChanged(prop, value) {
+    if (JSON.stringify(root[prop]) !== JSON.stringify(value)) root[prop] = value
+  }
+
   // Fast status reader
   Process {
     id: statusProc
@@ -310,10 +314,10 @@ BarWidget {
       onStreamFinished: {
         try {
           var data = JSON.parse(this.text)
-          if (data.config) root.cfg = data.config
-          if (data.env) root.envInfo = data.env
-          if (data.history) root.historyItems = data.history
-          if (data.models) root.modelsCatalog = data.models
+          if (data.config) root.assignIfChanged("cfg", data.config)
+          if (data.env) root.assignIfChanged("envInfo", data.env)
+          if (data.history) root.assignIfChanged("historyItems", data.history)
+          if (data.models) root.assignIfChanged("modelsCatalog", data.models)
           if (data.state) {
             root.dictationStatus = data.state.status || "idle"
             root.recordingStartedAt = data.state.started_at || 0
@@ -415,6 +419,7 @@ BarWidget {
     onTriggered: {
       if (root.dictationStatus === "done") {
         root.dictationStatus = "idle"
+        if (root.isPrimaryInstance) root.runBackend(["dismiss-error"], null)
       }
     }
   }

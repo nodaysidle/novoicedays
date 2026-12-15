@@ -7,6 +7,7 @@ import argparse
 from array import array
 from contextlib import contextmanager
 import fcntl
+import http.client
 import json
 import math
 import os
@@ -226,6 +227,21 @@ def _lifecycle_lock_if_free() -> Iterator[bool]:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def history_lock() -> Iterator[None]:
+    """Serialize history read-modify-write operations across CLI invocations."""
+    ensure_private_dir(RUNTIME_DIR)
+    fd = os.open(RUNTIME_DIR / "history.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _clean_single_line(val: str, max_len: int = 120) -> str:
@@ -448,7 +464,6 @@ def append_history(text: str, provider: str, polish: str, polish_preset: str = "
     cfg = load_config()
     if not cfg.get("history_enabled", True):
         return
-    items = load_history()
     entry = {
         "id": uuid.uuid4().hex[:10],
         "timestamp": int(time.time()),
@@ -458,22 +473,26 @@ def append_history(text: str, provider: str, polish: str, polish_preset: str = "
         "polish_preset": polish_preset if polish_preset in POLISH_PRESETS else "clean",
         "words": len(text.split()),
     }
-    items.insert(0, entry)
-    write_private_json(HISTORY_PATH, items[:MAX_HISTORY_ITEMS])
+    with history_lock():
+        items = load_history()
+        items.insert(0, entry)
+        write_private_json(HISTORY_PATH, items[:MAX_HISTORY_ITEMS])
 
 
 def clear_history() -> None:
-    if HISTORY_PATH.exists():
-        try:
-            HISTORY_PATH.unlink()
-        except OSError:
-            pass
+    with history_lock():
+        if HISTORY_PATH.exists():
+            try:
+                HISTORY_PATH.unlink()
+            except OSError:
+                pass
 
 
 def delete_history_item(item_id: str) -> list[dict[str, Any]]:
-    items = [item for item in load_history() if item.get("id") != item_id]
-    write_private_json(HISTORY_PATH, items)
-    return items
+    with history_lock():
+        items = [item for item in load_history() if item.get("id") != item_id]
+        write_private_json(HISTORY_PATH, items)
+        return items
 
 
 def _read_state_file() -> dict[str, Any]:
@@ -674,12 +693,13 @@ def run_recorder_helper(output_path: Path, level_path: Path) -> int:
     stop_requested = False
     proc: subprocess.Popen[bytes] | None = None
 
-    def _handle_stop(_signum: int, _frame: Any) -> None:
+    def _handle_stop(signum: int, _frame: Any) -> None:
         nonlocal stop_requested
+        forward = signal.SIGTERM if (stop_requested or signum == signal.SIGTERM) else signal.SIGINT
         stop_requested = True
         if proc is not None and proc.poll() is None:
             try:
-                proc.send_signal(signal.SIGINT)
+                proc.send_signal(forward)
             except OSError:
                 pass
 
@@ -1068,8 +1088,12 @@ def http_json_request(
                     raise APIError("Unexpected non-object JSON response from API", "network")
                 return parsed
         except urllib.error.HTTPError as exc:
-            err_body = exc.read(1024).decode("utf-8", errors="replace")
-            exc.close()
+            try:
+                err_body = exc.read(1024).decode("utf-8", errors="replace")
+            except (http.client.HTTPException, OSError):
+                err_body = ""
+            finally:
+                exc.close()
             code = exc.code
             if code in (401, 403):
                 raise APIError(f"Authentication failed (HTTP {code}): {err_body[:160]}", "auth") from exc
@@ -1078,7 +1102,7 @@ def http_json_request(
                 time.sleep(0.4)
                 continue
             raise APIError(f"HTTP {code}: {err_body[:160]}", "network") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             reason = getattr(exc, "reason", str(exc))
             last_exc = APIError(f"Network error: {reason}", "network")
             if attempt < retries:
@@ -1443,6 +1467,13 @@ def _stop_and_prepare_locked() -> tuple[dict[str, Any] | None, bytes | None, dic
     return None, audio_bytes, new_state
 
 
+def _same_inflight_session(cur_state: dict[str, Any], expected_state: dict[str, Any]) -> bool:
+    return (
+        cur_state.get("status") in ("transcribing", "polishing")
+        and cur_state.get("started_at") == expected_state.get("started_at")
+    )
+
+
 def stop_and_transcribe() -> dict[str, Any]:
     with lifecycle_lock():
         early_res, audio_bytes, state = _stop_and_prepare_locked()
@@ -1465,6 +1496,24 @@ def stop_and_transcribe() -> dict[str, Any]:
         provider = "deepgram"
         model = "nova-3"
 
+    def _record_stt_error(err: str, error_code: str) -> dict[str, Any]:
+        with lifecycle_lock():
+            cur_state = load_state()
+            if not _same_inflight_session(cur_state, state):
+                return {"ok": True, "cancelled": True, "text": ""}
+            save_state(
+                {
+                    **state,
+                    "status": "error",
+                    "started_at": 0,
+                    "stage_provider": provider,
+                    "error": err,
+                    "error_code": error_code,
+                }
+            )
+        send_notification("NovoiceDays Error", err)
+        return {"ok": False, "error": err, "error_code": error_code}
+
     try:
         if provider == "mistral":
             key = keys.get("MISTRAL_API_KEY", "")
@@ -1477,54 +1526,30 @@ def stop_and_transcribe() -> dict[str, Any]:
                 raise APIError("DEEPGRAM_API_KEY is not set in your shell.", "missing_key")
             transcript = transcribe_deepgram(audio_bytes, key, model, language, hints)
     except APIError as exc:
-        err = str(exc)[:200]
-        with lifecycle_lock():
-            save_state(
-                {
-                    **state,
-                    "status": "error",
-                    "started_at": 0,
-                    "stage_provider": provider,
-                    "error": err,
-                    "error_code": exc.error_code,
-                }
-            )
-        send_notification("NovoiceDays Error", err)
-        return {"ok": False, "error": err, "error_code": exc.error_code}
+        return _record_stt_error(str(exc)[:200], exc.error_code)
     except Exception as exc:
-        err = str(exc)[:200]
-        with lifecycle_lock():
-            save_state(
-                {
-                    **state,
-                    "status": "error",
-                    "started_at": 0,
-                    "stage_provider": provider,
-                    "error": err,
-                    "error_code": "network",
-                }
-            )
-        send_notification("NovoiceDays Error", err)
-        return {"ok": False, "error": err, "error_code": "network"}
+        return _record_stt_error(str(exc)[:200], "network")
 
     # Check if user cancelled while STT was in flight
     with lifecycle_lock():
         cur_state = load_state()
-        if cur_state["status"] == "idle":
+        if not _same_inflight_session(cur_state, state):
             return {"ok": True, "cancelled": True, "text": ""}
 
     if not transcript:
         with lifecycle_lock():
-            save_state(
-                {
-                    **state,
-                    "status": "idle",
-                    "started_at": 0,
-                    "stage_provider": "",
-                    "error": "",
-                    "error_code": "none",
-                }
-            )
+            cur_state = load_state()
+            if _same_inflight_session(cur_state, state):
+                save_state(
+                    {
+                        **state,
+                        "status": "idle",
+                        "started_at": 0,
+                        "stage_provider": "",
+                        "error": "",
+                        "error_code": "none",
+                    }
+                )
         return {"ok": True, "text": ""}
 
     if cfg.get("voice_commands", True):
@@ -1540,7 +1565,7 @@ def stop_and_transcribe() -> dict[str, Any]:
     if polish_prov != "none" and transcript:
         with lifecycle_lock():
             cur_state = load_state()
-            if cur_state["status"] == "idle":
+            if not _same_inflight_session(cur_state, state):
                 return {"ok": True, "cancelled": True, "text": ""}
             state = save_state(
                 {
@@ -1563,21 +1588,23 @@ def stop_and_transcribe() -> dict[str, Any]:
     transcript = transcript.strip()[:MAX_TRANSCRIPT_CHARS]
     if not transcript:
         with lifecycle_lock():
-            save_state(
-                {
-                    **state,
-                    "status": "idle",
-                    "started_at": 0,
-                    "stage_provider": "",
-                    "error": "",
-                    "error_code": "none",
-                }
-            )
+            cur_state = load_state()
+            if _same_inflight_session(cur_state, state):
+                save_state(
+                    {
+                        **state,
+                        "status": "idle",
+                        "started_at": 0,
+                        "stage_provider": "",
+                        "error": "",
+                        "error_code": "none",
+                    }
+                )
         return {"ok": True, "text": ""}
 
     with lifecycle_lock():
         cur_state = load_state()
-        if cur_state["status"] == "idle":
+        if not _same_inflight_session(cur_state, state):
             return {"ok": True, "cancelled": True, "text": ""}
 
         append_history(transcript, provider, polish_used, polish_preset=polish_preset)
@@ -1814,22 +1841,32 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "cycle-polish":
         res = cycle_polish(toggle=args.toggle, preset=args.preset)
     elif args.cmd == "clear-history":
-        clear_history()
-        res = {"ok": True, "history": []}
+        try:
+            clear_history()
+            res = {"ok": True, "history": []}
+        except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+            res = {"ok": False, "error": str(exc)}
     elif args.cmd == "delete-history":
-        res = {"ok": True, "history": delete_history_item(args.id)}
+        try:
+            res = {"ok": True, "history": delete_history_item(args.id)}
+        except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+            res = {"ok": False, "error": str(exc)}
     elif args.cmd == "set-config":
         try:
             updates = json.loads(args.json)
             if not isinstance(updates, dict):
                 raise ValueError("Expected a JSON object.")
-            res = {"ok": True, "config": save_config(updates)}
         except (json.JSONDecodeError, ValueError) as exc:
             res = {"ok": False, "error": f"Invalid config JSON: {exc}"}
+        else:
+            try:
+                res = {"ok": True, "config": save_config(updates)}
+            except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+                res = {"ok": False, "error": str(exc)}
     elif args.cmd == "set-hotkey":
         try:
             res = apply_hypr_hotkey(args.hotkey)
-        except ValueError as exc:
+        except (ValueError, OSError, UnicodeDecodeError, RuntimeError) as exc:
             res = {"ok": False, "error": str(exc)}
     elif args.cmd == "type-text":
         text_val, err = _resolve_text_arg(args)

@@ -1,12 +1,16 @@
 import fcntl
+import http.client
 import io
 import json
 import os
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -513,6 +517,190 @@ class NovoiceDaysTests(unittest.TestCase):
         ):
             keys = novoicedays.resolve_api_keys()
         self.assertEqual(keys.get("MISTRAL_API_KEY"), "secret123")
+
+    def test_dismiss_error_clears_done_preserves_last_text_and_keeps_transcribing(self):
+        novoicedays.save_state({"status": "done", "last_text": "hello world"})
+        res = novoicedays.dismiss_error()
+        self.assertTrue(res["ok"])
+        st = novoicedays.load_state()
+        self.assertEqual(st["status"], "idle")
+        self.assertEqual(st["last_text"], "hello world")
+
+        novoicedays.save_state({"status": "transcribing", "started_at": 42, "last_text": "hello world"})
+        novoicedays.dismiss_error()
+        st = novoicedays.load_state()
+        self.assertEqual(st["status"], "transcribing")
+        self.assertEqual(st["started_at"], 42)
+
+    def test_stop_and_transcribe_cancel_and_new_recording_guards(self):
+        novoicedays.save_config({"stt_provider": "mistral", "stt_model": "voxtral-mini-transcribe-3", "polish_provider": "none"})
+        novoicedays.ensure_private_dir(novoicedays.RUNTIME_DIR)
+
+        # (i) Cancel + new recording started while STT is in flight
+        novoicedays.AUDIO_PATH.write_bytes(b"RIFF" + b"\x00" * 6000)
+
+        def stt_then_new_rec(*_args: object) -> str:
+            novoicedays.save_state({"status": "recording", "started_at": 999})
+            return "stale transcript"
+
+        with (
+            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "m-key"}),
+            mock.patch.object(novoicedays, "transcribe_mistral", side_effect=stt_then_new_rec),
+            mock.patch.object(novoicedays, "inject_text") as m_inject,
+            mock.patch.object(novoicedays, "_recorder_alive", return_value=True),
+        ):
+            res = novoicedays.stop_and_transcribe()
+        self.assertTrue(res.get("cancelled"), res)
+        m_inject.assert_not_called()
+        self.assertEqual(novoicedays.load_history(), [])
+        with mock.patch.object(novoicedays, "_recorder_alive", return_value=True):
+            st = novoicedays.load_state()
+        self.assertEqual(st["status"], "recording")
+        self.assertEqual(st["started_at"], 999)
+
+        # (ii) Cancel to idle while STT is in flight, then STT raises APIError
+        novoicedays.save_state({"status": "idle", "started_at": 0})
+        novoicedays.AUDIO_PATH.write_bytes(b"RIFF" + b"\x00" * 6000)
+
+        def stt_cancel_then_fail(*_args: object) -> str:
+            novoicedays.save_state({"status": "idle", "started_at": 0})
+            raise novoicedays.APIError("boom", "network")
+
+        with (
+            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "m-key"}),
+            mock.patch.object(novoicedays, "transcribe_mistral", side_effect=stt_cancel_then_fail),
+            mock.patch.object(novoicedays, "send_notification") as m_notify,
+        ):
+            res = novoicedays.stop_and_transcribe()
+        self.assertTrue(res.get("cancelled"), res)
+        self.assertEqual(novoicedays.load_state()["status"], "idle")
+        m_notify.assert_not_called()
+
+        # (iii) Plain APIError with no cancel still yields status "error"
+        novoicedays.AUDIO_PATH.write_bytes(b"RIFF" + b"\x00" * 6000)
+        with (
+            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "m-key"}),
+            mock.patch.object(
+                novoicedays, "transcribe_mistral", side_effect=novoicedays.APIError("boom", "network")
+            ),
+        ):
+            res = novoicedays.stop_and_transcribe()
+        self.assertFalse(res["ok"])
+        self.assertEqual(novoicedays.load_state()["status"], "error")
+
+    def test_history_lock_serializes_and_roundtrips(self):
+        novoicedays.append_history("first", "mistral", "none")
+        novoicedays.append_history("second", "mistral", "none")
+        items = novoicedays.load_history()
+        self.assertEqual(len(items), 2)
+        target_id = items[0]["id"]
+
+        novoicedays.ensure_private_dir(novoicedays.RUNTIME_DIR)
+        lock_fd = os.open(novoicedays.RUNTIME_DIR / "history.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        done = threading.Event()
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+            def _worker() -> None:
+                novoicedays.delete_history_item(target_id)
+                done.set()
+
+            t = threading.Thread(target=_worker)
+            t.start()
+            self.assertFalse(done.wait(timeout=0.15))
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        self.assertTrue(done.wait(timeout=2.0))
+        t.join(timeout=2.0)
+        self.assertEqual(len(novoicedays.load_history()), 1)
+
+        novoicedays.clear_history()
+        self.assertEqual(novoicedays.load_history(), [])
+
+    def test_http_json_request_retries_remote_disconnected_and_maps_oserror(self):
+        ok_resp = _FakeHTTPResponse(b'{"text": "ok"}')
+        with (
+            mock.patch(
+                "urllib.request.urlopen",
+                side_effect=[http.client.RemoteDisconnected("closed"), ok_resp],
+            ) as m_open,
+            mock.patch.object(novoicedays.time, "sleep"),
+        ):
+            data = novoicedays.http_json_request("https://x", {}, b"")
+        self.assertEqual(data, {"text": "ok"})
+        self.assertEqual(m_open.call_count, 2)
+
+        with (
+            mock.patch("urllib.request.urlopen", side_effect=ConnectionResetError("reset")) as m_open,
+            mock.patch.object(novoicedays.time, "sleep"),
+        ):
+            with self.assertRaises(novoicedays.APIError) as ctx:
+                novoicedays.http_json_request("https://x", {}, b"")
+        self.assertEqual(ctx.exception.error_code, "network")
+        self.assertEqual(m_open.call_count, 2)
+
+    def test_recorder_helper_escalates_sigterm_to_child(self):
+        repo_dir = str(Path(__file__).resolve().parent.parent)
+        out_wav = self.tmp / "runtime" / "rec.wav"
+        lvl_file = self.tmp / "runtime" / "level"
+        ready_file = self.tmp / "runtime" / "ready"
+        child_code = (
+            f"import pathlib, signal, sys, time; "
+            f"signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            f"pathlib.Path({str(ready_file)!r}).write_text('1'); "
+            "sys.stdout.buffer.write(bytes(3200)); sys.stdout.buffer.flush(); time.sleep(30)"
+        )
+        helper_code = (
+            f"import pathlib, sys; sys.path.insert(0, {repo_dir!r}); import novoicedays; "
+            f"novoicedays.find_raw_recorder_cmd = lambda: [sys.executable, '-c', {child_code!r}]; "
+            f"sys.exit(novoicedays.run_recorder_helper(pathlib.Path({str(out_wav)!r}), pathlib.Path({str(lvl_file)!r})))"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", helper_code])
+        try:
+            deadline = time.monotonic() + 2.0
+            while not ready_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready_file.exists(), "recorder child did not start")
+            proc.send_signal(signal.SIGINT)
+            time.sleep(0.1)
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=2.0)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+    def test_cli_filesystem_errors_return_json(self):
+        novoicedays.HYPR_BINDINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        bad_bytes = b"\xff\xfe\xff"
+        novoicedays.HYPR_BINDINGS_PATH.write_bytes(bad_bytes)
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = novoicedays.main(["set-hotkey", "ALT + D"])
+        self.assertEqual(rc, 1)
+        parsed = json.loads(buf.getvalue())
+        self.assertFalse(parsed["ok"])
+        self.assertTrue(parsed.get("error"))
+        self.assertEqual(novoicedays.HYPR_BINDINGS_PATH.read_bytes(), bad_bytes)
+
+        for argv, target in (
+            (["set-hotkey", "ALT + D"], "apply_hypr_hotkey"),
+            (["delete-history", "abc"], "delete_history_item"),
+            (["clear-history"], "clear_history"),
+            (["set-config", "--json", "{\"language\": \"en\"}"], "save_config"),
+        ):
+            buf = io.StringIO()
+            with (
+                mock.patch.object(novoicedays, target, side_effect=PermissionError("denied")),
+                mock.patch("sys.stdout", buf),
+            ):
+                rc = novoicedays.main(argv)
+            self.assertEqual(rc, 1, argv)
+            parsed = json.loads(buf.getvalue())
+            self.assertFalse(parsed["ok"], argv)
+            self.assertIn("denied", parsed.get("error", ""), argv)
 
 
 if __name__ == "__main__":
