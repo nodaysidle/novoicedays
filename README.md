@@ -19,6 +19,13 @@
 
 Hold your shortcut, speak, release, and your words appear directly in whatever app you are typing in.
 
+<p align="center">
+  <img src="assets/screenshots/history.png" width="46%" align="top" alt="History showing Slovenian, Italian and English sample transcripts" />
+  <img src="assets/screenshots/correction.png" width="46%" align="top" alt="Remembering a spelling correction in Vocabulary" />
+</p>
+
+> **Upgrading from v1?** Export `OPENROUTER_API_KEY` in your shell. NovoiceDays now uses OpenRouter for all transcription and optional AI Polish. Existing vocabulary and history stay local. Preferred terms accompany audio requests.
+
 ## Transcription
 
 NovoiceDays sends each finished recording to OpenRouter’s speech-to-text endpoint. Hold **Alt + D** to dictate, release to type, or press **Escape** while holding to discard. The floating waveform shows a manually selected language, warns about silence, and confirms delivery.
@@ -55,7 +62,15 @@ omarchy bar put arch.novoicedays --section right
 omarchy-restart-shell
 ```
 
-For a local checkout, link it to `~/.config/omarchy/plugins/arch.novoicedays` instead of installing another copy. Use **Settings → Apply** to install or refresh the managed hotkey block in `~/.config/hypr/bindings.lua` after upgrading. The older v1.0.0 archive predates OpenRouter support.
+### Release archive
+
+Download [novoicedays-v2.0.0.tar.gz](https://github.com/nodaysidle/novoicedays/releases/download/v2.0.0/novoicedays-v2.0.0.tar.gz) and extract it directly into an empty `~/.config/omarchy/plugins/arch.novoicedays/` directory. Enable it with `omarchy plugin enable arch.novoicedays` and add it to the bar with `omarchy bar put arch.novoicedays --section right`.
+
+### Upgrading and setting the hotkey
+
+For a CLI installation, run `omarchy plugin update arch.novoicedays`. For a symlinked checkout, update the checkout directly. Restart the shell with `omarchy restart shell` if the old popup persists.
+
+Open the AV widget, go to **Settings**, and click **Apply** beside the shortcut to install or refresh the managed hotkey block in `~/.config/hypr/bindings.lua`.
 
 ## Requirements
 

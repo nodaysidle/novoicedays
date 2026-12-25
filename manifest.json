@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "arch.novoicedays",
   "name": "NovoiceDays",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "arch",
   "description": "OpenRouter push-to-talk dictation with MAI Transcribe 2.5, multilingual voice commands and local vocabulary",
   "kinds": ["bar-widget"],
