@@ -13,6 +13,7 @@ Flickable {
   required property bool hotkeyFeedbackError
   required property var strings
 
+  property bool commandsExpanded: false
   signal applyHotkey(string hotkey)
   signal updateConfig(var updates)
   signal copyExportSnippet(string snippet)
@@ -21,6 +22,7 @@ Flickable {
   readonly property bool textInputFocused: hotkeyField.activeFocus
 
   contentWidth: width
+  onVisibleChanged: if (!visible) contentY = 0
   contentHeight: contentCol.implicitHeight
   implicitHeight: contentCol.implicitHeight
   clip: true
@@ -38,6 +40,116 @@ Flickable {
     id: contentCol
     width: parent.width
     spacing: Style.space(9)
+
+    Dropdown {
+      visible: tab.cfg.stt_model === "microsoft/mai-transcribe-2.5"
+      width: parent.width
+      label: tab.strings.t("section.style")
+      options: [
+        {value: "clean", label: tab.strings.t("style.clean")},
+        {value: "verbatim", label: tab.strings.t("style.verbatim")}
+      ]
+      value: tab.cfg.transcribe_style || "clean"
+      onChanged: value => tab.updateConfig({transcribe_style: value})
+    }
+
+    Dropdown {
+      width: parent.width
+      label: tab.strings.t("section.quick_polish")
+      options: ["none", "clean", "concise", "email", "code"].map(p => ({
+        value: p, label: p === "none" ? tab.strings.t("provider.none") : tab.strings.t("preset." + p)
+      }))
+      value: tab.cfg.polish_provider === "none" ? "none" : tab.cfg.polish_preset
+      onChanged: value => tab.updateConfig(value === "none" ? {polish_provider: "none"}
+        : {polish_provider: "openrouter", polish_preset: value})
+    }
+
+    Repeater {
+      model: ["history_enabled", "retry_audio"]
+      RowLayout {
+        required property string modelData
+        width: parent.width
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: tab.strings.t("label." + modelData)
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          wrapMode: Text.Wrap
+        }
+        ToggleSwitch {
+          checked: !!tab.cfg[modelData]
+          onToggled: {
+            var change = {}
+            change[modelData] = !tab.cfg[modelData]
+            tab.updateConfig(change)
+          }
+        }
+      }
+    }
+
+    // 4. Voice commands toggle + collapsible cheat sheet
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(8)
+
+      Text {
+        Layout.fillWidth: true
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        text: tab.strings.t("label.voice_commands")
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      ToggleSwitch {
+        checked: tab.cfg.voice_commands !== false
+        onToggled: tab.updateConfig({ voice_commands: !(tab.cfg.voice_commands !== false) })
+      }
+    }
+
+    Column {
+      visible: tab.cfg.voice_commands !== false
+      width: parent.width
+      spacing: Style.space(5)
+
+      Button {
+        focusable: true
+        fontSize: Style.font.caption
+        verticalPadding: Style.space(2)
+        horizontalPadding: Style.space(4)
+        foreground: Commons.Color.muted
+        text: tab.commandsExpanded
+          ? (tab.strings.t("action.hide_commands") + " ▴")
+          : (tab.strings.t("action.show_commands") + " ▾")
+        onClicked: tab.commandsExpanded = !tab.commandsExpanded
+      }
+
+      BorderSurface {
+        visible: tab.commandsExpanded
+        width: parent.width
+        implicitHeight: cheatText.implicitHeight + Style.space(12)
+        radius: Style.cornerRadius > 0 ? Style.space(5) : 0
+        color: Qt.alpha(Commons.Color.popups.text, 0.03)
+        borderSpec: Border.surfaceSpec("popups", "border", Qt.alpha(Commons.Color.popups.text, 0.1), 1)
+
+        Text {
+          id: cheatText
+          anchors.fill: parent
+          anchors.margins: Style.space(6)
+          textFormat: Text.PlainText
+          wrapMode: Text.Wrap
+          text: tab.strings.t("commands.hint")
+          color: Commons.Color.muted
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+
+    PanelSeparator { width: parent.width }
 
     // 1. Push-to-Talk Hotkey
     PanelSectionHeader {
@@ -221,10 +333,7 @@ Flickable {
 
       Repeater {
         model: [
-          { key: "MISTRAL_API_KEY", role: tab.strings.t("provider.mistral") },
-          { key: "DEEPGRAM_API_KEY", role: tab.strings.t("provider.deepgram") },
-          { key: "DEEPSEEK_API_KEY", role: tab.strings.t("provider.deepseek") },
-          { key: "ANTHROPIC_API_KEY", role: tab.strings.t("provider.anthropic") }
+          { key: "OPENROUTER_API_KEY" }
         ]
 
         BorderSurface {

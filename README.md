@@ -5,7 +5,7 @@
 <h1 align="center">NovoiceDays</h1>
 
 <p align="center">
-  Private, local-first, system-wide push-to-talk dictation for <strong>Omarchy</strong> (<code>Quickshell</code> + <code>Hyprland</code>).
+  OpenRouter-powered, system-wide push-to-talk dictation for <strong>Omarchy</strong> (<code>Quickshell</code> + <code>Hyprland</code>).
 </p>
 
 <p align="center">
@@ -19,28 +19,35 @@
 
 Hold your shortcut, speak, release, and your words appear directly in whatever app you are typing in.
 
-## Highlights
+## Transcription
 
-- **System-wide push-to-talk**: Uses Hyprland `bind_hold` (`ALT + D` by default, configurable from the UI) and `wtype` / clipboard injection to type into any focused Wayland window.
-- **Calm, non-distracting floating pill**: Low-profile, bar-edge-aware `OverlayWindow` pill (`WlrKeyboardFocus.None`) with real-time RMS-reactive waveform metering, muted-mic detection, traveling dots while transcribing, breathing sparkle while polishing, and brief `Typed` / `Copied` or error confirmations.
-- **Custom `AV` bar monogram**: Compact geometric `AV` icon in your active Omarchy theme's accent color (`Commons.Color.accent`), with a subtle polish-active indicator dot and setup badge. Supports horizontal and vertical bars as well as multi-monitor setups.
-- **Low-latency Speech-to-Text**:
-  - **Mistral**: `voxtral-mini-transcribe-3`
-  - **Deepgram**: `nova-3`, `nova-2`
-- **Quick AI Polishing & Presets**:
-  - Switch providers (`Off`, `DeepSeek`, `Anthropic`) and prompt presets (`Clean`, `Concise`, `Email`, `Code`) directly from the always-visible strip at the top of the popup.
-  - **DeepSeek**: `deepseek-chat`
-  - **Anthropic**: `claude-haiku-4-5-20251001`, `claude-sonnet-4-5-20250929`
-- **Voice commands**: Spoken punctuation (`period`, `comma`, `new line`, `new paragraph`, `question mark`, `exclamation mark`, `colon`, `semicolon`, `open quote`, `close quote`, `em dash`) and editing (`scratch that`, `delete last word`, `clear all`), with an in-popup collapsible cheat sheet.
-- **Spelling & phrase hints**: Custom names, jargon, and `wrong -> Right` replacements passed to Deepgram keyterms and LLM polishing.
-- **Local-first privacy**:
-  - Temporary 16kHz mono WAV recordings are deleted immediately after transcription.
-  - API keys are read from your shell environment (`MISTRAL_API_KEY`, `DEEPGRAM_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`) and never written to disk.
-  - Local transcript history (`~/.local/share/novoicedays/history.json`, `0600`) can be disabled or cleared anytime, with 1-click re-type and copy actions.
+NovoiceDays sends each finished recording to OpenRouter’s speech-to-text endpoint. Hold **Alt + D** to dictate, release to type, or press **Escape** while holding to discard. The floating waveform shows a manually selected language, warns about silence, and confirms delivery.
+
+| Model | OpenRouter ID | Approximate cost per audio hour |
+| --- | --- | --- |
+| Microsoft MAI Transcribe 2.5 (default) | `microsoft/mai-transcribe-2.5` | $0.10 |
+| ElevenLabs Scribe v3 | `elevenlabs/scribe-v3` | $0.20 |
+| NVIDIA Nemotron 3.5 Transcribe | `nvidia/nemotron-3.5-transcribe` | $0.06 |
+
+The popup shows estimates. Check [OpenRouter](https://openrouter.ai/collections/speech-to-text-models/) for current rates. Model changes are manual. Older Mistral and Deepgram settings migrate to MAI. No secondary speech service receives a failed request.
+
+Select **Auto** for multilingual recognition or pin **EN**, **IT** or **SL**. MAI defaults to Clean to remove fillers. Choose Verbatim in Settings to keep them. Voice commands and spelling corrections are separate processing steps.
+
+## Popup
+
+- **History** shows time, language when available, model, and word count. Click a transcript to expand it. Copy, type again, delete, or select **Correct**. Highlight a word in the original or enter it, supply the preferred spelling, then choose **Remember**. This changes that history entry and future dictation. Previously typed text in other apps stays as it was.
+- **Vocabulary** manages up to 256 spellings and corrections. Leave the first field blank for a preferred spelling. A rule like `Omarky -> Omarchy` also replaces the misheard phrase locally.
+- **Settings** includes voice commands in English, Italian and Slovenian, shortcut presets, text delivery, retry, history and key status. Optional AI Polish uses GPT-4.1 mini on OpenRouter and defaults to Off. It adds a separately billed text request. If polish fails, the original transcription is delivered.
+
+## Privacy and storage
+
+- The backend reads `OPENROUTER_API_KEY` from the process or interactive shell. The widget receives only a presence flag. Audio and preferred terms go to the selected model through OpenRouter. Enabling AI Polish also sends transcript text and vocabulary for polishing.
+- The 16 kHz mono WAV is removed from the runtime directory before the request. **Keep failed audio** is off by default. When enabled, a failed clip is kept privately for 60 seconds. Retry uses the current model. Cancel, dismiss, disabling retry or starting a new recording removes the clip.
+- Settings live in `~/.config/novoicedays/config.json`. Local history holds up to 50 entries in `~/.local/share/novoicedays/history.json`. Disabling history stops new entries. Use Clear to delete existing ones. Runtime status includes the latest text.
 
 ## Download & Install
 
-### Option 1: Omarchy CLI (Recommended)
+### Omarchy CLI
 
 ```bash
 omarchy plugin add https://github.com/nodaysidle/novoicedays --enable
@@ -48,19 +55,7 @@ omarchy bar put arch.novoicedays --section right
 omarchy-restart-shell
 ```
 
-### Option 2: Download Release Archive
-
-Grab the latest release tarball from the [**Releases page**](https://github.com/nodaysidle/novoicedays/releases/latest):
-
-```bash
-curl -LO https://github.com/nodaysidle/novoicedays/releases/download/v1.0.0/novoicedays-v1.0.0.tar.gz
-mkdir -p ~/.config/omarchy/plugins/arch.novoicedays
-tar -xzf novoicedays-v1.0.0.tar.gz -C ~/.config/omarchy/plugins/arch.novoicedays
-omarchy plugin validate ~/.config/omarchy/plugins/arch.novoicedays
-omarchy plugin enable arch.novoicedays
-omarchy bar put arch.novoicedays --section right
-omarchy-restart-shell
-```
+For a local checkout, link it to `~/.config/omarchy/plugins/arch.novoicedays` instead of installing another copy. Use **Settings → Apply** to install or refresh the managed hotkey block in `~/.config/hypr/bindings.lua` after upgrading. The older v1.0.0 archive predates OpenRouter support.
 
 ## Requirements
 
@@ -68,45 +63,21 @@ omarchy-restart-shell
 - `pw-record` (PipeWire; falls back to `parecord` or `arecord`)
 - `wtype` (falls back to `wl-copy`)
 - `python3` (standard library only, zero external packages)
-- Shell API keys: `MISTRAL_API_KEY` or `DEEPGRAM_API_KEY` for STT; optional `DEEPSEEK_API_KEY` or `ANTHROPIC_API_KEY` for polishing.
+- Export `OPENROUTER_API_KEY` in your shell and click **Re-check** in Settings.
 
 ## Usage
 
 | Action | Control |
 | :--- | :--- |
-| **Push-to-talk** | Hold **`ALT + D`** and release (configurable in **Hotkey & Keys**) |
+| **Push-to-talk** | Hold **`ALT + D`** and release (configurable in **Settings**) |
 | **Open popup** | **Left-click** the `AV` icon in the bar |
 | **Start / Stop dictation** | **Right-click** the `AV` icon in the bar |
-| **Switch popup tabs** | Press **`1`** (History), **`2`** (Pipeline), or **`3`** (Hotkey & Keys) |
+| **Switch popup tabs** | Press **`1`** (History), **`2`** (Vocabulary), or **`3`** (Settings) |
 | **Dismiss popup / Cancel recording** | Press **`Esc`** inside the popup |
 
 ### Shell IPC (`qs ipc`)
 
-`BarWidget.qml` registers the `arch.novoicedays` IPC target with: `toggle`, `cancel`, `cyclePolish`, `pasteLast`, `open`, `close`, and `refreshState`.
-
-## Project Structure
-
-```text
-novoicedays/
-├── assets/
-│   └── logo.svg                 # Geometric AV monogram icon
-├── components/
-│   ├── AvMonogram.qml           # Reusable Canvas AV mark + status badges
-│   ├── SpeakingPill.qml         # Calm RMS-reactive OverlayWindow pill
-│   ├── QuickPolishStrip.qml     # Always-visible Polish provider + preset strip
-│   ├── StatusBanner.qml         # Actionable setup & dismissible error banners
-│   ├── HistoryTab.qml           # Deduplicated history ListView (Type / Copy / Delete)
-│   ├── PipelineTab.qml          # STT, Polish model, language, voice commands & hints
-│   └── HotkeyKeysTab.qml        # Hotkey presets, injection mode & key diagnostics
-├── i18n/
-│   └── en.json                  # UI translation catalog
-├── tests/
-│   └── test_novoicedays.py      # Unit tests
-├── BarWidget.qml                # Bar widget orchestrator, IPC & popup host
-├── novoicedays.py               # Audio capture, RMS metering, STT, polish & typing
-├── manifest.json                # Omarchy plugin manifest (arch.novoicedays)
-└── LICENSE                      # MIT License
-```
+`BarWidget.qml` registers the `arch.novoicedays` IPC target with `status`, `toggle`, `cancel`, `cyclePolish`, `pasteLast`, `open`, `close`, and `refreshState`.
 
 ## Testing
 

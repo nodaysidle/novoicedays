@@ -7,6 +7,7 @@ import qs.Ui
 Column {
   id: banners
 
+  required property bool canRetry
   required property bool needsSetup
   required property var envInfo
   required property string errorMessage
@@ -24,6 +25,7 @@ Column {
   readonly property bool hasError: errorMessage !== ""
   readonly property bool showSetupBanner: needsSetup && !hasError
   readonly property bool missingRecorder: !(envInfo && envInfo.recorder)
+  readonly property bool missingDelivery: !envInfo.wtype && !envInfo.wl_copy
   readonly property bool isKeyError: errorCode === "missing_key" || errorCode === "auth"
 
   visible: hasError || showSetupBanner
@@ -80,6 +82,7 @@ Column {
         wrapMode: Text.Wrap
         text: banners.missingRecorder
           ? banners.strings.t("banner.setup_missing_recorder")
+          : banners.missingDelivery ? banners.strings.t("banner.setup_missing_delivery")
           : banners.strings.t("banner.setup_missing_key")
         color: Commons.Color.muted
         font.family: Style.font.family
@@ -91,7 +94,7 @@ Column {
         spacing: Style.space(6)
 
         Button {
-          visible: !banners.missingRecorder
+          visible: !banners.missingRecorder && !banners.missingDelivery
           focusable: true
           bordered: true
           fontSize: Style.font.caption
@@ -100,7 +103,7 @@ Column {
           onClicked: {
             banners.copiedFlash = true
             copyFlashTimer.restart()
-            banners.copyExportSnippet('set -Ux MISTRAL_API_KEY "your-key-here"')
+            banners.copyExportSnippet('set -Ux OPENROUTER_API_KEY "your-key-here"')
           }
         }
 
@@ -168,9 +171,10 @@ Column {
           bordered: true
           fontSize: Style.font.caption
           verticalPadding: Style.space(3)
-          text: banners.isKeyError ? banners.strings.t("action.open_keys") : banners.strings.t("action.retry")
+          text: banners.canRetry ? banners.strings.t("action.retry")
+            : banners.isKeyError ? banners.strings.t("action.open_keys") : banners.strings.t("action.record_again")
           onClicked: {
-            if (banners.isKeyError) banners.openKeysTab()
+            if (banners.isKeyError && !banners.canRetry) banners.openKeysTab()
             else banners.retryDictation()
           }
         }

@@ -4,7 +4,7 @@
   "name": "NovoiceDays",
   "version": "1.0.0",
   "author": "arch",
-  "description": "Private, local-first system-wide dictation with push-to-talk, voice commands, phrase hints, and optional AI polishing",
+  "description": "OpenRouter push-to-talk dictation with MAI Transcribe 2.5, multilingual voice commands and local vocabulary",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"

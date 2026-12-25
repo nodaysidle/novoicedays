@@ -11,7 +11,8 @@ ColumnLayout {
   required property var historyItems
   required property var strings
 
-  signal toggleHistoryEnabled(bool enabled)
+  required property var models
+  signal correct(var item)
   signal clearHistory()
   signal copyHistoryItem(string historyId)
   signal typeHistoryItem(string historyId)
@@ -54,10 +55,14 @@ ColumnLayout {
     var parts = []
     var ts = formatTimestamp(item.timestamp)
     if (ts) parts.push(ts)
-    var stt = providerLabel(item.provider)
+    var model = tab.models.find(m => m.value === item.model)
+    var lang = String(item.language || "").toLowerCase().split("-")[0]
+    var shortLang = ({eng:"en", english:"en", slv:"sl", slovenian:"sl", ita:"it", italian:"it"})[lang] || lang
+    if (shortLang) parts.push(shortLang === "auto" ? strings.t("lang.auto") : shortLang.toUpperCase())
+    var stt = model ? model.label : providerLabel(item.provider)
     if (stt) parts.push(stt)
     if (item.polish && item.polish !== "none") {
-      var pol = providerLabel(item.polish)
+      var pol = "✦"
       var pre = presetLabel(item.polish_preset)
       parts.push(pre ? (pol + " · " + pre) : pol)
     }
@@ -67,24 +72,17 @@ ColumnLayout {
     return parts.join(" · ")
   }
 
-  // Controls row: privacy toggle + guarded clear button
   RowLayout {
+    visible: tab.historyItems.length > 0
     Layout.fillWidth: true
-    spacing: Style.space(8)
-
     Text {
       Layout.fillWidth: true
       textFormat: Text.PlainText
-      elide: Text.ElideRight
-      text: tab.strings.t("label.history_enabled")
-      color: Commons.Color.popups.text
+      text: tab.cfg.history_enabled ? tab.strings.t("history.local") : tab.strings.t("empty.history_off")
+      color: Commons.Color.muted
       font.family: Style.font.family
-      font.pixelSize: Style.font.body
-    }
-
-    ToggleSwitch {
-      checked: tab.cfg.history_enabled !== false
-      onToggled: tab.toggleHistoryEnabled(!(tab.cfg.history_enabled !== false))
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideRight
     }
 
     Button {
@@ -147,28 +145,14 @@ ColumnLayout {
     boundsBehavior: Flickable.StopAtBounds
     model: tab.historyItems
 
-    delegate: BorderSurface {
+    delegate: Item {
       id: rowCard
       required property var modelData
-      required property int index
-
       property bool expanded: false
       property bool copiedFlash: false
-      readonly property bool isLatest: index === 0
       readonly property string itemId: String(modelData.id || "")
-
-      width: ListView.view ? ListView.view.width : 0
-      implicitHeight: itemCol.implicitHeight + Style.space(14)
-      radius: Style.cornerRadius > 0 ? Style.space(6) : 0
-      color: isLatest
-        ? Qt.alpha(Commons.Color.accent, 0.07)
-        : Qt.alpha(Commons.Color.popups.text, 0.04)
-      borderSpec: Border.surfaceSpec(
-        "popups",
-        "border",
-        isLatest ? Qt.alpha(Commons.Color.accent, 0.34) : Qt.alpha(Commons.Color.popups.text, 0.12),
-        1
-      )
+      width: ListView.view.width
+      implicitHeight: itemCol.implicitHeight + Style.space(12)
 
       Timer {
         id: rowCopyTimer
@@ -183,55 +167,9 @@ ColumnLayout {
         anchors.margins: Style.space(7)
         spacing: Style.space(5)
 
-        // Clickable transcript text (click to expand / collapse)
-        Item {
-          width: parent.width
-          implicitHeight: transcriptText.implicitHeight
-
-          Text {
-            id: transcriptText
-            width: parent.width
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            maximumLineCount: rowCard.expanded ? 0 : 3
-            elide: Text.ElideRight
-            text: String(rowCard.modelData.text || "")
-            color: Commons.Color.popups.text
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-          }
-
-          MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: rowCard.expanded = !rowCard.expanded
-          }
-        }
-
-        // Metadata + action buttons row
         RowLayout {
           width: parent.width
-          spacing: Style.space(5)
-
-          Rectangle {
-            visible: rowCard.isLatest
-            radius: Style.cornerRadius > 0 ? Style.space(3) : 0
-            color: Qt.alpha(Commons.Color.accent, 0.18)
-            implicitWidth: latestTag.implicitWidth + Style.space(8)
-            implicitHeight: latestTag.implicitHeight + Style.space(2)
-
-            Text {
-              id: latestTag
-              anchors.centerIn: parent
-              textFormat: Text.PlainText
-              text: tab.strings.t("label.latest")
-              color: Commons.Color.accent
-              font.family: Style.font.family
-              font.pixelSize: Math.max(9, Style.font.caption - 1)
-              font.bold: true
-            }
-          }
-
+          spacing: Style.space(2)
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
@@ -239,23 +177,29 @@ ColumnLayout {
             text: tab.metadataLine(rowCard.modelData)
             color: Commons.Color.muted
             font.family: Style.font.family
-            font.pixelSize: Math.max(9, Style.font.caption - 1)
+            font.pixelSize: Style.font.caption
           }
-
           Button {
             focusable: true
-            bordered: true
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(4)
+            verticalPadding: Style.space(2)
+            text: tab.strings.t("action.correct")
+            foreground: Commons.Color.accent
+            onClicked: tab.correct(rowCard.modelData)
+          }
+          Button {
+            focusable: true
             fontSize: Style.font.caption
             verticalPadding: Style.space(2)
-            horizontalPadding: Style.space(6)
-            text: tab.strings.t("action.type_again")
+            horizontalPadding: Style.space(5)
+            text: "󰌌"
             tooltipText: tab.strings.t("action.type_again")
             onClicked: tab.typeHistoryItem(rowCard.itemId)
           }
 
           Button {
             focusable: true
-            bordered: true
             fontSize: Style.font.caption
             verticalPadding: Style.space(2)
             horizontalPadding: Style.space(5)
@@ -279,6 +223,24 @@ ColumnLayout {
             onClicked: tab.deleteHistoryItem(rowCard.itemId)
           }
         }
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          wrapMode: Text.Wrap
+          maximumLineCount: rowCard.expanded ? 10000 : 3
+          elide: Text.ElideRight
+          text: String(rowCard.modelData.text || "")
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: rowCard.expanded = !rowCard.expanded
+          }
+        }
+        PanelSeparator { width: parent.width }
       }
     }
   }

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""NovoiceDays — local-first, privacy-focused system-wide dictation engine for Omarchy."""
+"""NovoiceDays — OpenRouter push-to-talk dictation for Omarchy."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 from array import array
 from contextlib import contextmanager
 import fcntl
@@ -13,13 +14,13 @@ import math
 import os
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -52,7 +53,8 @@ MAX_RESPONSE_BYTES = 512 * 1024  # 512 KB cap on API responses
 MAX_AUDIO_BYTES = 24 * 1024 * 1024  # 24 MB (~12.5 min of 16kHz 16-bit mono WAV)
 MAX_TRANSCRIPT_CHARS = 16000
 MAX_HISTORY_ITEMS = 50
-MAX_HINTS = 40
+MAX_HINTS = 256
+RETRY_SECONDS = 60
 MAX_HINT_CHARS = 80
 HTTP_TIMEOUT_SEC = 25
 SAMPLE_RATE = 16000
@@ -60,42 +62,18 @@ SAMPLE_WIDTH = 2
 CHANNELS = 1
 PCM_CHUNK_BYTES = 1600  # 50ms of 16kHz 16-bit mono PCM (20 Hz RMS updates)
 
-API_KEY_NAMES = (
-    "MISTRAL_API_KEY",
-    "DEEPGRAM_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "DEEPSEEK_API_KEY",
-)
-
-STT_MODELS: dict[str, list[dict[str, str]]] = {
-    "mistral": [
-        {"value": "voxtral-mini-transcribe-3", "label": "Voxtral Mini Transcribe 3"},
-    ],
-    "deepgram": [
-        {"value": "nova-3", "label": "Nova-3"},
-        {"value": "nova-2", "label": "Nova-2"},
+API_KEY_NAMES = ("OPENROUTER_API_KEY",)
+MAI = "microsoft/mai-transcribe-2.5"
+STT_MODELS = {
+    "openrouter": [
+        {"value": MAI, "label": "MAI Transcribe 2.5", "rate": "$0.10/h"},
+        {"value": "elevenlabs/scribe-v3", "label": "Scribe v3", "rate": "~$0.20/h"},
+        {"value": "nvidia/nemotron-3.5-transcribe", "label": "Nemotron 3.5", "rate": "~$0.06/h"},
     ],
 }
-
-POLISH_MODELS: dict[str, list[dict[str, str]]] = {
-    "none": [{"value": "none", "label": "Off (Raw + Voice Commands)"}],
-    "deepseek": [
-        {"value": "deepseek-chat", "label": "DeepSeek Chat (Fast)"},
-    ],
-    "anthropic": [
-        {"value": "claude-haiku-4-5-20251001", "label": "Claude Haiku 4.5 (Fast)"},
-        {"value": "claude-sonnet-4-5-20250929", "label": "Claude Sonnet 4.5"},
-    ],
-}
-
-LEGACY_MODEL_MAP: dict[str, str] = {
-    # Earlier Voxtral choices: -latest rejects multi-word context_bias terms, and
-    # voxtral-small-latest is not a transcription model (HTTP 400 "Invalid model").
-    "voxtral-mini-latest": "voxtral-mini-transcribe-3",
-    "voxtral-small-latest": "voxtral-mini-transcribe-3",
-    "voxtral-mini-transcribe-3-0": "voxtral-mini-transcribe-3",
-    "claude-haiku-5-5": "claude-haiku-4-5-20251001",
-    "claude-sonnet-5-5": "claude-sonnet-4-5-20250929",
+POLISH_MODELS = {
+    "none": [{"value": "none", "label": "Off"}],
+    "openrouter": [{"value": "openai/gpt-4.1-mini", "label": "GPT-4.1 mini"}],
 }
 
 POLISH_PRESETS: tuple[str, ...] = ("clean", "concise", "email", "code")
@@ -103,8 +81,10 @@ PASTE_MODES: tuple[str, ...] = ("wtype", "clipboard")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "setup_completed": False,
-    "stt_provider": "mistral",
-    "stt_model": "voxtral-mini-transcribe-3",
+    "stt_provider": "openrouter",
+    "stt_model": MAI,
+    "transcribe_style": "clean",
+    "retry_audio": False,
     "polish_provider": "none",
     "polish_model": "none",
     "polish_preset": "clean",
@@ -119,7 +99,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 DEFAULT_STATE: dict[str, Any] = {
     "status": "idle",  # idle | recording | transcribing | polishing | done | error
     "started_at": 0,
-    "stage_provider": "",  # mistral | deepgram | deepseek | anthropic | ""
+    "stage_provider": "",
+    "session_id": "",
     "polish_preset": "clean",  # clean | concise | email | code
     "delivery_method": "",  # wtype | clipboard | wl-copy | ""
     "last_text": "",
@@ -261,18 +242,13 @@ def _normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
     for bool_key in ("setup_completed", "voice_commands", "history_enabled"):
         cfg[bool_key] = bool(cfg.get(bool_key, DEFAULT_CONFIG[bool_key]))
 
-    # STT provider & model
-    stt_prov = _clean_single_line(str(cfg.get("stt_provider", "mistral"))).lower()
-    if stt_prov not in STT_MODELS:
-        stt_prov = DEFAULT_CONFIG["stt_provider"]
-    cfg["stt_provider"] = stt_prov
-
-    stt_mod = _clean_single_line(str(cfg.get("stt_model", "")))
-    stt_mod = LEGACY_MODEL_MAP.get(stt_mod, stt_mod)
-    valid_stt = _valid_model_values(STT_MODELS, stt_prov)
-    if stt_mod not in valid_stt:
-        stt_mod = valid_stt[0]
-    cfg["stt_model"] = stt_mod
+    # All older speech engines migrate to MAI. Never route audio via a second API key.
+    cfg["stt_provider"] = "openrouter"
+    cfg["retry_audio"] = raw_cfg.get("retry_audio") is True
+    if cfg["stt_model"] not in _valid_model_values(STT_MODELS, "openrouter"):
+        cfg["stt_model"] = MAI
+    if cfg["transcribe_style"] not in ("clean", "verbatim"):
+        cfg["transcribe_style"] = "clean"
 
     # Polish provider & model
     pol_prov = _clean_single_line(str(cfg.get("polish_provider", "none"))).lower()
@@ -281,7 +257,6 @@ def _normalize_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
     cfg["polish_provider"] = pol_prov
 
     pol_mod = _clean_single_line(str(cfg.get("polish_model", "")))
-    pol_mod = LEGACY_MODEL_MAP.get(pol_mod, pol_mod)
     valid_pol = _valid_model_values(POLISH_MODELS, pol_prov)
     if pol_prov == "none":
         pol_mod = "none"
@@ -338,14 +313,19 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
     for key, val in updates.items():
         if key not in DEFAULT_CONFIG:
             continue
+        if key == "retry_audio" and not isinstance(val, bool):
+            continue
         if key == "hints":
             cfg[key] = sanitize_hints(val)
-        elif key in ("setup_completed", "voice_commands", "history_enabled"):
+        elif key in ("setup_completed", "voice_commands", "history_enabled", "retry_audio"):
             cfg[key] = bool(val)
         elif isinstance(val, str):
             cfg[key] = _clean_single_line(val)
     normalized = _normalize_config(cfg)
     write_private_json(CONFIG_PATH, normalized)
+    if updates.get("retry_audio") is False:
+        with lifecycle_lock():
+            _clear_retry()
     return normalized
 
 
@@ -460,7 +440,8 @@ def get_history_item(item_id: str) -> dict[str, Any] | None:
     return None
 
 
-def append_history(text: str, provider: str, polish: str, polish_preset: str = "clean") -> None:
+def append_history(text: str, provider: str, polish: str, polish_preset: str = "clean", *,
+                   model: str = "", language: str = "") -> None:
     cfg = load_config()
     if not cfg.get("history_enabled", True):
         return
@@ -469,6 +450,8 @@ def append_history(text: str, provider: str, polish: str, polish_preset: str = "
         "timestamp": int(time.time()),
         "text": text[:MAX_TRANSCRIPT_CHARS],
         "provider": provider,
+        "model": model,
+        "language": language,
         "polish": polish,
         "polish_preset": polish_preset if polish_preset in POLISH_PRESETS else "clean",
         "words": len(text.split()),
@@ -477,6 +460,30 @@ def append_history(text: str, provider: str, polish: str, polish_preset: str = "
         items = load_history()
         items.insert(0, entry)
         write_private_json(HISTORY_PATH, items[:MAX_HISTORY_ITEMS])
+
+
+def remember(heard: str, preferred: str, item_id: str = "") -> dict[str, Any]:
+    heard, preferred = heard.strip(), preferred.strip()
+    hint = f"{heard} -> {preferred}" if heard else preferred
+    if not preferred or "->" in heard or "->" in preferred or len(hint) > MAX_HINT_CHARS or (item_id and not heard):
+        raise ValueError("Enter a spelling or correction of at most 80 characters.")
+    with history_lock():
+        items = load_history()
+        if item_id:
+            item = next((x for x in items if x.get("id") == item_id), None)
+            if not item or not _hint_pattern(heard).search(item.get("text", "")):
+                raise ValueError("Enter a whole word or phrase from the transcript.")
+            item["text"] = apply_hints(item["text"], [hint])[:MAX_TRANSCRIPT_CHARS]
+            item["words"] = len(item["text"].split())
+        source = (heard or preferred).casefold()
+        hints = [h for h in load_config()["hints"]
+                 if h.split("->", 1)[0].strip().casefold() != source]
+        if len(hints) >= MAX_HINTS:
+            raise ValueError("Vocabulary is full. Remove one entry first.")
+        cfg = save_config({"hints": [hint, *hints]})
+        if item_id:
+            write_private_json(HISTORY_PATH, items)
+    return {"ok": True, "config": cfg}
 
 
 def clear_history() -> None:
@@ -777,7 +784,7 @@ def check_environment() -> dict[str, Any]:
     has_recorder = any(shutil.which(cmd) for cmd in ("pw-record", "parecord", "arecord"))
     has_wtype = bool(shutil.which("wtype"))
     has_wl_copy = bool(shutil.which("wl-copy"))
-    has_stt = bool(keys.get("MISTRAL_API_KEY") or keys.get("DEEPGRAM_API_KEY"))
+    has_stt = bool(keys.get("OPENROUTER_API_KEY"))
     return {
         "recorder": has_recorder,
         "wtype": has_wtype,
@@ -785,6 +792,31 @@ def check_environment() -> dict[str, Any]:
         "keys": {k: (k in keys) for k in API_KEY_NAMES},
         "ready": has_recorder and (has_wtype or has_wl_copy) and has_stt,
     }
+
+
+def _retry_path() -> Path:
+    return RUNTIME_DIR / "retry.wav"
+
+
+def _clear_retry() -> None:
+    _retry_path().unlink(missing_ok=True)
+
+
+def _retry_available(state: dict[str, Any]) -> bool:
+    return (state["status"] == "error" and state["error_code"] in ("network", "auth", "missing_key")
+            and time.time() < state["updated_at"] + RETRY_SECONDS and _retry_path().is_file())
+
+
+def _keep_failed_audio(audio: bytes, session_id: str) -> None:
+    try:
+        with _retry_path().open("xb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(audio)
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_expire", session_id],
+                         start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        _clear_retry()
 
 
 def _start_recording_locked() -> dict[str, Any]:
@@ -795,6 +827,7 @@ def _start_recording_locked() -> dict[str, Any]:
         return {"ok": False, "status": state["status"], "error": "Transcription already in progress."}
 
     ensure_private_dir(RUNTIME_DIR)
+    _clear_retry()
     for stale in (AUDIO_PATH, LEVEL_PATH):
         if stale.exists():
             try:
@@ -897,6 +930,7 @@ def stop_recorder_process() -> None:
 def cancel_recording() -> dict[str, Any]:
     with lifecycle_lock():
         stop_recorder_process()
+        _clear_retry()
         if AUDIO_PATH.exists():
             try:
                 AUDIO_PATH.unlink()
@@ -920,6 +954,7 @@ def dismiss_error() -> dict[str, Any]:
     with lifecycle_lock():
         state = load_state()
         if state["status"] in ("error", "done"):
+            _clear_retry()
             save_state(
                 {
                     **state,
@@ -941,21 +976,9 @@ def cycle_polish(toggle: bool = False, preset: str | None = None) -> dict[str, A
         if cfg["polish_provider"] != "none":
             cfg = save_config({"polish_provider": "none", "polish_model": "none"})
         else:
-            if keys.get("DEEPSEEK_API_KEY"):
-                cfg = save_config({"polish_provider": "deepseek", "polish_model": "deepseek-chat"})
-            elif keys.get("ANTHROPIC_API_KEY"):
-                cfg = save_config(
-                    {
-                        "polish_provider": "anthropic",
-                        "polish_model": POLISH_MODELS["anthropic"][0]["value"],
-                    }
-                )
-            else:
-                return {
-                    "ok": False,
-                    "error": "Set DEEPSEEK_API_KEY or ANTHROPIC_API_KEY to enable AI polish.",
-                    **get_full_status(),
-                }
+            if not keys.get("OPENROUTER_API_KEY"):
+                return {"ok": False, "error": "Set OPENROUTER_API_KEY to enable polish.", **get_full_status()}
+            cfg = save_config({"polish_provider": "openrouter"})
     elif preset is not None:
         if preset not in POLISH_PRESETS:
             return {"ok": False, "error": f"Unknown polish preset: {preset}", **get_full_status()}
@@ -966,13 +989,16 @@ def cycle_polish(toggle: bool = False, preset: str | None = None) -> dict[str, A
         next_preset = POLISH_PRESETS[(idx + 1) % len(POLISH_PRESETS)]
         cfg = save_config({"polish_preset": next_preset})
 
-    # Keep state.json's polish_preset synced
-    state = load_state()
-    save_state({**state, "polish_preset": cfg["polish_preset"]})
+    with lifecycle_lock():
+        state = load_state()
+        if state["status"] == "idle":
+            save_state({**state, "polish_preset": cfg["polish_preset"]})
+        else:
+            notify_shell_refresh()
     return {"ok": True, **get_full_status()}
 
 
-def apply_voice_commands(text: str) -> str:
+def apply_voice_commands(text: str, language: str = "en") -> str:
     """Process spoken punctuation and editing commands deterministically."""
     if not text:
         return ""
@@ -991,12 +1017,37 @@ def apply_voice_commands(text: str) -> str:
         (r"\bclose quote\b", '"'),
         (r"\bem dash\b", " — "),
     ]
+    # Enable local aliases for the pinned or recognized language.
+    lang = language.lower().split("-")[0]
+    if lang in ("it", "ita", "italian", "auto"):
+        replacements.extend([
+            (r"\bnuovo paragrafo\b[.,]?", "\n\n"),
+            (r"\b(?:nuova riga|a capo)\b[.,]?", "\n"),
+            (r"\bpunto e virgola\b", ";"), (r"\bdue punti\b", ":"),
+            (r"\bpunto interrogativo\b", "?"), (r"\bpunto esclamativo\b", "!"),
+            (r"\bvirgola\b", ","), (r"\bpunto\b", "."),
+            (r"\bcancella (?:l['’]ultima |ultima )parola\b", "delete last word"),
+            (r"\bcancella (?:l['’]ultima |ultima )frase\b", "scratch that"),
+            (r"\bcancella tutto\b", "clear all"),
+        ])
+    if lang in ("sl", "slv", "slovenian", "auto"):
+        replacements.extend([
+            (r"\bnov odstavek\b[.,]?", "\n\n"),
+            (r"\bnova vrstica\b[.,]?", "\n"),
+            (r"\bpodpičje\b", ";"), (r"\bdvopičje\b", ":"),
+            (r"\bvprašaj\b", "?"), (r"\bklicaj\b", "!"),
+            (r"\bvejica\b", ","), (r"\bpika\b", "."),
+            (r"\b(?:izbriši|zbriši) zadnjo besedo\b", "delete last word"),
+            (r"\b(?:izbriši|zbriši) zadnji stavek\b", "scratch that"),
+            (r"\b(?:izbriši|zbriši) vse\b", "clear all"),
+        ])
     out = text
     for pat, rep in replacements:
         out = re.sub(pat, rep, out, flags=re.IGNORECASE)
 
     # Collapse spaces before punctuation so sentence-ending periods attach before undo
     out = re.sub(r"[ \t]+([.,?!;:])", r"\1", out)
+    out = re.sub(r"(?<![.])([.!?,])\.(?![.])", r"\1", out)
 
     # 2. Handle destructive/undo voice commands sequentially
     undo_pattern = re.compile(
@@ -1037,7 +1088,7 @@ def apply_voice_commands(text: str) -> str:
     if out:
         out = out[0].upper() + out[1:]
         out = re.sub(
-            r"([.!?]\s+|\n+)([a-z])",
+            r"([.!?]\s+|\n+)([a-zčšžàèéìòù])",
             lambda m: m.group(1) + m.group(2).upper(),
             out,
         )
@@ -1045,7 +1096,7 @@ def apply_voice_commands(text: str) -> str:
 
 
 def _hint_pattern(term: str) -> re.Pattern[str]:
-    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
 
 
 def apply_hints(text: str, hints: list[str]) -> str:
@@ -1096,7 +1147,9 @@ def http_json_request(
                 exc.close()
             code = exc.code
             if code in (401, 403):
-                raise APIError(f"Authentication failed (HTTP {code}): {err_body[:160]}", "auth") from exc
+                raise APIError(f"OpenRouter rejected this request (HTTP {code}). Check your key and model access.", "auth") from exc
+            if code == 402:
+                raise APIError("OpenRouter credits or spending limit reached.", "network") from exc
             if (code == 429 or 500 <= code < 600) and attempt < retries:
                 last_exc = APIError(f"HTTP {code}: {err_body[:160]}", "network")
                 time.sleep(0.4)
@@ -1125,92 +1178,36 @@ def bias_terms(hints: list[str]) -> list[str]:
     return terms
 
 
-def transcribe_deepgram(audio_bytes: bytes, api_key: str, model: str, language: str, hints: list[str]) -> str:
-    params: list[tuple[str, str]] = [
-        ("model", model or "nova-3"),
-        ("smart_format", "true"),
-        ("punctuate", "true"),
-    ]
-    if language and language != "auto":
-        params.append(("language", language))
-
-    plain_terms = bias_terms(hints)[:25]
-    if plain_terms:
-        param_name = "keyterm" if (model or "nova-3").startswith("nova-3") else "keywords"
-        for term in plain_terms:
-            params.append((param_name, term))
-
-    query = urllib.parse.urlencode(params)
-    url = f"https://api.deepgram.com/v1/listen?{query}"
+def transcribe_openrouter(
+    audio_bytes: bytes, api_key: str, model: str, language: str, hints: list[str], style: str = "clean",
+) -> tuple[str, str]:
+    if not api_key:
+        raise APIError("Set OPENROUTER_API_KEY in your shell.", "missing_key")
+    payload: dict[str, Any] = {
+        "model": model,
+        "input_audio": {"data": base64.b64encode(audio_bytes).decode("ascii"), "format": "wav"},
+        "response_format": "verbose_json",
+    }
+    if language != "auto":
+        payload["language"] = language
+    terms = bias_terms(hints)
+    if terms:
+        payload["keyterms"] = terms
+    if model == MAI:
+        payload["provider"] = {"options": {"azure": {"enhancedMode": {
+            "modelOptions": {"transcribeStyle": style}
+        }}}}
     data = http_json_request(
-        url,
-        headers={
-            "Authorization": f"Token {api_key}",
-            "Content-Type": "audio/wav",
-        },
-        body=audio_bytes,
+        "https://openrouter.ai/api/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        body=json.dumps(payload).encode(),
     )
-    results = data.get("results") or {}
-    channels = results.get("channels") or [] if isinstance(results, dict) else []
-    if not channels or not isinstance(channels[0], dict):
-        return ""
-    alts = channels[0].get("alternatives") or []
-    if not alts or not isinstance(alts[0], dict):
-        return ""
-    return str(alts[0].get("transcript") or "").strip()
-
-
-def transcribe_mistral(
-    audio_bytes: bytes, api_key: str, model: str, language: str, hints: list[str] | None = None
-) -> str:
-    terms = bias_terms(hints or [])
-    try:
-        return _mistral_transcription_request(audio_bytes, api_key, model, language, terms)
-    except APIError as exc:
-        # A long recording plus context can exceed the model's window (HTTP 400).
-        # Never lose a dictation to the wordlist: retry once without it, and say so.
-        if terms and str(exc).startswith(("HTTP 400", "HTTP 422")):
-            send_notification("NovoiceDays", f"Wordlist skipped for this dictation: {str(exc)[:120]}")
-            return _mistral_transcription_request(audio_bytes, api_key, model, language, [])
-        raise
-
-
-def _mistral_transcription_request(
-    audio_bytes: bytes, api_key: str, model: str, language: str, terms: list[str]
-) -> str:
-    boundary = f"----NovoiceDays{uuid.uuid4().hex}"
-    parts: list[bytes] = []
-
-    def add_field(name: str, value: str) -> None:
-        safe_val = _clean_single_line(value, max_len=120)
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{safe_val}\r\n'.encode("utf-8")
-        )
-
-    safe_model = LEGACY_MODEL_MAP.get(model, model) or "voxtral-mini-transcribe-3"
-    add_field("model", safe_model)
-    if language and language != "auto":
-        add_field("language", language)
-    for term in terms:
-        add_field("context_bias", term)
-
-    parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="recording.wav"\r\n'
-        f"Content-Type: audio/wav\r\n\r\n".encode("utf-8")
-    )
-    parts.append(audio_bytes)
-    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(parts)
-
-    data = http_json_request(
-        "https://api.mistral.ai/v1/audio/transcriptions",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
-        body=body,
-    )
-    return str(data.get("text") or "").strip()
+    if data.get("error") or not isinstance(data.get("text"), str):
+        raise APIError("OpenRouter returned no valid transcript.", "network")
+    detected = data.get("language")
+    if not isinstance(detected, str) or not re.fullmatch(r"[a-zA-Z]{2,16}(?:-[a-zA-Z0-9]{2,8})?", detected):
+        detected = language
+    return data["text"].strip(), detected
 
 
 _PRESET_INSTRUCTIONS: dict[str, str] = {
@@ -1283,73 +1280,32 @@ def polish_text(
 
     system_prompt, user_prompt = build_polish_prompts(text, preset, hints)
 
-    if provider == "anthropic":
-        key = keys.get("ANTHROPIC_API_KEY", "")
-        if not key:
-            raise APIError("ANTHROPIC_API_KEY is not set in your shell.", "missing_key")
-        safe_model = LEGACY_MODEL_MAP.get(model, model) or POLISH_MODELS["anthropic"][0]["value"]
-        max_tokens = min(4096, max(1024, len(text) // 2 + 256))
-        payload = json.dumps(
-            {
-                "model": safe_model,
-                "max_tokens": max_tokens,
-                "system": system_prompt,
-                "messages": [{"role": "user", "content": user_prompt}],
-            }
-        ).encode("utf-8")
-        data = http_json_request(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            body=payload,
-        )
-        content = data.get("content") or []
-        if isinstance(content, list):
-            polished = "".join(
-                str(block.get("text") or "")
-                for block in content
-                if isinstance(block, dict) and block.get("type") == "text"
-            )
-            polished = _strip_transcript_tags(polished)
+    key = keys.get("OPENROUTER_API_KEY")
+    if not key:
+        raise APIError("Set OPENROUTER_API_KEY in your shell.", "missing_key")
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": min(8192, max(1024, len(text) // 2 + 256)),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    data = http_json_request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        body=json.dumps(payload).encode(),
+    )
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        choice = choices[0]
+        msg = choice.get("message")
+        if choice.get("finish_reason") == "stop" and isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            polished = _strip_transcript_tags(msg["content"])
             if polished:
                 return polished[:MAX_TRANSCRIPT_CHARS]
-        raise APIError("Anthropic returned an empty polish response.", "network")
-
-    if provider == "deepseek":
-        key = keys.get("DEEPSEEK_API_KEY", "")
-        if not key:
-            raise APIError("DEEPSEEK_API_KEY is not set in your shell.", "missing_key")
-        payload = json.dumps(
-            {
-                "model": model or "deepseek-chat",
-                "temperature": 0.1,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            }
-        ).encode("utf-8")
-        data = http_json_request(
-            "https://api.deepseek.com/chat/completions",
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-            },
-            body=payload,
-        )
-        choices = data.get("choices") or []
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message") or {}
-            if isinstance(msg, dict):
-                polished = _strip_transcript_tags(str(msg.get("content") or ""))
-                if polished:
-                    return polished[:MAX_TRANSCRIPT_CHARS]
-        raise APIError("DeepSeek returned an empty polish response.", "network")
-
-    return text
+    raise APIError("OpenRouter returned incomplete polish.", "network")
 
 
 def copy_to_clipboard(text: str) -> tuple[bool, str]:
@@ -1446,17 +1402,12 @@ def _stop_and_prepare_locked() -> tuple[dict[str, Any] | None, bytes | None, dic
         return {"ok": False, "error": err, "error_code": "recorder"}, None, state
 
     cfg = load_config()
-    keys = resolve_api_keys()
-    provider = cfg.get("stt_provider", "mistral")
-    if provider == "deepgram" and not keys.get("DEEPGRAM_API_KEY") and keys.get("MISTRAL_API_KEY"):
-        provider = "mistral"
-    elif provider == "mistral" and not keys.get("MISTRAL_API_KEY") and keys.get("DEEPGRAM_API_KEY"):
-        provider = "deepgram"
-
+    provider = "openrouter"
     new_state = save_state(
         {
             **state,
             "status": "transcribing",
+            "session_id": uuid.uuid4().hex,
             "stage_provider": provider,
             "polish_preset": cfg.get("polish_preset", "clean"),
             "delivery_method": "",
@@ -1470,37 +1421,38 @@ def _stop_and_prepare_locked() -> tuple[dict[str, Any] | None, bytes | None, dic
 def _same_inflight_session(cur_state: dict[str, Any], expected_state: dict[str, Any]) -> bool:
     return (
         cur_state.get("status") in ("transcribing", "polishing")
-        and cur_state.get("started_at") == expected_state.get("started_at")
+        and cur_state.get("session_id") == expected_state.get("session_id")
     )
 
 
-def stop_and_transcribe() -> dict[str, Any]:
+def stop_and_transcribe(retry: bool = False) -> dict[str, Any]:
     with lifecycle_lock():
+        if retry:
+            current = load_state()
+            if not load_config()["retry_audio"] or not _retry_available(current):
+                return {"ok": False, "error": "Retry expired. Record again."}
+            _retry_path().replace(AUDIO_PATH)
+        elif _retry_available(load_state()):
+            return {"ok": False, "error": "Use retry to transcribe the saved clip."}
         early_res, audio_bytes, state = _stop_and_prepare_locked()
     if early_res is not None or audio_bytes is None:
         return early_res or {"ok": False, "error": "No recording captured"}
 
     cfg = load_config()
     keys = resolve_api_keys()
-    provider = cfg.get("stt_provider", "mistral")
-    model = cfg.get("stt_model", "voxtral-mini-transcribe-3")
-    language = cfg.get("language", "auto")
-    hints = cfg.get("hints", [])
-    polish_preset = cfg.get("polish_preset", "clean")
-
-    # Fallback automatically if selected provider key isn't set
-    if provider == "deepgram" and not keys.get("DEEPGRAM_API_KEY") and keys.get("MISTRAL_API_KEY"):
-        provider = "mistral"
-        model = "voxtral-mini-transcribe-3"
-    elif provider == "mistral" and not keys.get("MISTRAL_API_KEY") and keys.get("DEEPGRAM_API_KEY"):
-        provider = "deepgram"
-        model = "nova-3"
+    provider = "openrouter"
+    model = cfg["stt_model"]
+    language = cfg["language"]
+    hints = cfg["hints"]
+    polish_preset = cfg["polish_preset"]
 
     def _record_stt_error(err: str, error_code: str) -> dict[str, Any]:
         with lifecycle_lock():
             cur_state = load_state()
             if not _same_inflight_session(cur_state, state):
                 return {"ok": True, "cancelled": True, "text": ""}
+            if cfg["retry_audio"] and load_config()["retry_audio"]:
+                _keep_failed_audio(audio_bytes, state["session_id"])
             save_state(
                 {
                     **state,
@@ -1515,16 +1467,9 @@ def stop_and_transcribe() -> dict[str, Any]:
         return {"ok": False, "error": err, "error_code": error_code}
 
     try:
-        if provider == "mistral":
-            key = keys.get("MISTRAL_API_KEY", "")
-            if not key:
-                raise APIError("MISTRAL_API_KEY is not set in your shell.", "missing_key")
-            transcript = transcribe_mistral(audio_bytes, key, model, language, hints)
-        else:
-            key = keys.get("DEEPGRAM_API_KEY", "")
-            if not key:
-                raise APIError("DEEPGRAM_API_KEY is not set in your shell.", "missing_key")
-            transcript = transcribe_deepgram(audio_bytes, key, model, language, hints)
+        transcript, detected = transcribe_openrouter(
+            audio_bytes, keys.get("OPENROUTER_API_KEY", ""), model, language, hints, cfg["transcribe_style"]
+        )
     except APIError as exc:
         return _record_stt_error(str(exc)[:200], exc.error_code)
     except Exception as exc:
@@ -1553,7 +1498,7 @@ def stop_and_transcribe() -> dict[str, Any]:
         return {"ok": True, "text": ""}
 
     if cfg.get("voice_commands", True):
-        transcript = apply_voice_commands(transcript)
+        transcript = apply_voice_commands(transcript, language if language != "auto" else detected)
 
     transcript = apply_hints(transcript, hints)
 
@@ -1607,7 +1552,7 @@ def stop_and_transcribe() -> dict[str, Any]:
         if not _same_inflight_session(cur_state, state):
             return {"ok": True, "cancelled": True, "text": ""}
 
-        append_history(transcript, provider, polish_used, polish_preset=polish_preset)
+        append_history(transcript, provider, polish_used, polish_preset, model=model, language=detected)
         ok_inject, method = inject_text(transcript, cfg.get("paste_mode", "wtype"))
         if ok_inject and method == "wl-copy":
             send_notification("NovoiceDays", "Copied to clipboard (paste with Ctrl+V).")
@@ -1704,7 +1649,7 @@ def _lua_escape(value: str) -> str:
 
 def apply_hypr_hotkey(hotkey: str) -> dict[str, Any]:
     cleaned = validate_hotkey(hotkey)
-    script_path = str(Path(__file__).resolve())
+    script_path = shlex.quote(str(Path(__file__).resolve()))
     start_cmd = _lua_escape(f"{script_path} start")
     stop_cmd = _lua_escape(f"{script_path} stop")
     escaped_hotkey = _lua_escape(cleaned)
@@ -1723,12 +1668,43 @@ def apply_hypr_hotkey(hotkey: str) -> dict[str, Any]:
     }
     opts = ", { ignore_mods = true }" if key_token in modifier_keysyms else ""
 
-    block = (
-        "-- BEGIN NOVOICEDAYS HOTKEY\n"
-        f'o.bind_hold("{escaped_hotkey}", "NovoiceDays dictate (hold)", "{start_cmd}", '
-        f'"NovoiceDays stop", "{stop_cmd}"{opts})\n'
-        "-- END NOVOICEDAYS HOTKEY\n"
-    )
+    cancel_cmd = _lua_escape(f"{script_path} cancel")
+    # Keep Escape available to applications outside of the hold. Never unbind
+    # a chord globally, since other Omarchy tools may have their own handlers.
+    modifiers = cleaned.split(" + ")[:-1]
+    escape_keys = ["Escape"]
+    if modifiers:
+        escape_keys.append(" + ".join([*modifiers, "Escape"]))
+    keys_lua = ", ".join(f'"{key}"' for key in escape_keys)
+    block = f"""-- BEGIN NOVOICEDAYS HOTKEY
+do
+  local cancelled = false
+  local escapes = {{}}
+  local function listen(enabled)
+    for _, bind in ipairs(escapes) do
+      if tostring(bind) ~= "HL.Keybind(expired)" then bind:set_enabled(enabled) end
+    end
+  end
+  local function cancel()
+    cancelled = true
+    listen(false)
+    hl.exec_cmd("{cancel_cmd}")
+  end
+  for _, key in ipairs({{{keys_lua}}}) do
+    table.insert(escapes, hl.bind(key, cancel))
+  end
+  listen(false)
+  o.bind_hold("{escaped_hotkey}", "NovoiceDays dictate (hold)", function()
+    cancelled = false
+    listen(true)
+    hl.exec_cmd("{start_cmd}")
+  end, "NovoiceDays stop", function()
+    listen(false)
+    if not cancelled then hl.exec_cmd("{stop_cmd}") end
+  end{opts})
+end
+-- END NOVOICEDAYS HOTKEY
+"""
 
     if not HYPR_BINDINGS_PATH.exists():
         new_content = block
@@ -1769,9 +1745,11 @@ def _resolve_text_arg(args: argparse.Namespace) -> tuple[str | None, str | None]
 
 
 def get_full_status() -> dict[str, Any]:
+    state = load_state()
     return {
         "config": load_config(),
-        "state": load_state(),
+        "state": state,
+        "can_retry": _retry_available(state),
         "env": check_environment(),
         "history": load_history(),
         "models": {"stt": STT_MODELS, "polish": POLISH_MODELS},
@@ -1784,6 +1762,12 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("start")
     sub.add_parser("stop")
+    sub.add_parser("retry")
+    sub.add_parser("_expire").add_argument("session")
+    correction = sub.add_parser("remember")
+    correction.add_argument("heard")
+    correction.add_argument("preferred")
+    correction.add_argument("history_id", nargs="?", default="")
     sub.add_parser("cancel")
     sub.add_parser("toggle")
     sub.add_parser("status")
@@ -1821,6 +1805,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.cmd == "_expire":
+        time.sleep(RETRY_SECONDS)
+        with lifecycle_lock():
+            if load_state()["session_id"] == args.session:
+                _clear_retry()
+                notify_shell_refresh()
+        return 0
     if args.cmd == "_record":
         return run_recorder_helper(Path(args.output), Path(args.level_file))
     if args.cmd == "watch-level":
@@ -1830,6 +1821,13 @@ def main(argv: list[str] | None = None) -> int:
         res = start_recording()
     elif args.cmd == "stop":
         res = stop_and_transcribe()
+    elif args.cmd == "retry":
+        res = stop_and_transcribe(retry=True)
+    elif args.cmd == "remember":
+        try:
+            res = remember(args.heard, args.preferred, args.history_id)
+        except (ValueError, OSError, RuntimeError) as exc:
+            res = {"ok": False, "error": str(exc)}
     elif args.cmd == "cancel":
         res = cancel_recording()
     elif args.cmd == "toggle":

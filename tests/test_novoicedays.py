@@ -112,51 +112,105 @@ class NovoiceDaysTests(unittest.TestCase):
         hints = ["Omarchy", "No Days Idle -> nodaysidle", "nodaysidle", "omarchy", "  ", "x -> "]
         self.assertEqual(novoicedays.bias_terms(hints), ["Omarchy", "nodaysidle"])
 
-    def test_mistral_sends_context_bias_per_term(self):
-        captured: list[bytes] = []
+    def test_openrouter_request_and_language_detection(self):
+        for model in novoicedays.STT_MODELS["openrouter"]:
+            with mock.patch.object(novoicedays, "http_json_request", return_value={"text": " Živjo! ", "language": "sl"}) as req:
+                out = novoicedays.transcribe_openrouter(
+                    b"wav", "token", model["value"], "auto", ["omarky -> Omarchy", "Omarchy"]
+                )
+            self.assertEqual(out, ("Živjo!", "sl"))
+            self.assertEqual(req.call_args.args[0], "https://openrouter.ai/api/v1/audio/transcriptions")
+            self.assertEqual(req.call_args.kwargs["headers"]["Authorization"], "Bearer token")
+            payload = json.loads(req.call_args.kwargs["body"])
+            self.assertEqual(payload["input_audio"], {"format": "wav", "data": "d2F2"})
+            self.assertEqual(payload["keyterms"], ["Omarchy"])
+            self.assertEqual(payload["model"], model["value"])
+            self.assertNotIn("language", payload)
+            self.assertEqual("provider" in payload, model["value"] == novoicedays.MAI)
 
-        def fake_http(url: str, headers: dict[str, str], body: bytes, **_kw: object) -> dict[str, object]:
-            captured.append(body)
-            return {"text": "hi"}
+    def test_pinned_language_and_style(self):
+        with mock.patch.object(novoicedays, "http_json_request", return_value={"text": "Ciao."}) as req:
+            result = novoicedays.transcribe_openrouter(b"a", "key", novoicedays.MAI, "it", [], "verbatim")
+        payload = json.loads(req.call_args.kwargs["body"])
+        self.assertEqual(result, ("Ciao.", "it"))
+        self.assertNotIn("keyterms", payload)
+        self.assertEqual(payload["language"], "it")
+        self.assertEqual(payload["provider"]["options"]["azure"]["enhancedMode"]["modelOptions"]["transcribeStyle"], "verbatim")
 
-        hints = ["Omarchy", "No Days Idle -> nodaysidle", "nodaysidle", "Arch Linux"]
-        with mock.patch.object(novoicedays, "http_json_request", side_effect=fake_http):
-            self.assertEqual(
-                novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto", hints), "hi"
-            )
-        body = captured[0].decode("utf-8", errors="replace")
-        self.assertEqual(body.count('name="context_bias"'), 3)
-        for term in ("Omarchy", "nodaysidle", "Arch Linux"):
-            self.assertIn(f'name="context_bias"\r\n\r\n{term}\r\n', body)
-        self.assertNotIn("No Days Idle", body)
-        self.assertIn('name="model"\r\n\r\nvoxtral-mini-transcribe-3\r\n', body)
+    def test_multilingual_commands(self):
+        commands = novoicedays.apply_voice_commands
+        self.assertEqual(commands("ciao virgola come stai punto interrogativo", "ita"), "Ciao, come stai?")
+        self.assertEqual(commands("prej izbriši vse živjo vejica svet pika nova vrstica čaj", "sl"), "Živjo, svet.\nČaj")
+        self.assertEqual(commands("ciao mondo cancella l’ultima parola", "it"), "Ciao")
+        self.assertEqual(commands("Punto is a car", "en"), "Punto is a car")
 
-    def test_mistral_retries_without_context_bias_when_rejected(self):
-        bodies: list[bytes] = []
+    def test_remember_updates_only_target_and_keeps_other_hints(self):
+        novoicedays.save_config({"hints": ["Quickshell", "omarky -> Other"]})
+        novoicedays.append_history("Use Omarky.", "openrouter", "none", model=novoicedays.MAI, language="en")
+        row = novoicedays.load_history()[0]
+        self.assertEqual((row["model"], row["language"]), (novoicedays.MAI, "en"))
+        with self.assertRaises(ValueError):
+            novoicedays.remember("mar", "other", row["id"])
+        novoicedays.remember("Omarky", "Omarchy", row["id"])
+        self.assertEqual(novoicedays.load_history()[0]["text"], "Use Omarchy.")
+        self.assertEqual(novoicedays.load_config()["hints"], ["Omarky -> Omarchy", "Quickshell"])
 
-        def fake_http(url: str, headers: dict[str, str], body: bytes, **_kw: object) -> dict[str, object]:
-            bodies.append(body)
-            if len(bodies) == 1:
-                raise novoicedays.APIError("HTTP 400: invalid_request_prompt_too_long", "network")
-            return {"text": "ok"}
+    def test_retry_opt_in_and_expiration(self):
+        for keep in (False, True):
+            novoicedays.save_config({"retry_audio": keep})
+            novoicedays.save_state({"status": "idle"})
+            clip = b"RIFF" + b"x" * 5500
+            novoicedays.AUDIO_PATH.write_bytes(clip)
+            with (mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "old"}),
+                  mock.patch.object(novoicedays.subprocess, "Popen"), mock.patch.object(novoicedays, "http_json_request") as http):
+                self.assertEqual(novoicedays.stop_and_transcribe()["error_code"], "missing_key")
+                http.assert_not_called()
+            self.assertEqual(novoicedays._retry_available(novoicedays.load_state()), keep)
+            self.assertEqual(novoicedays._retry_path().exists(), keep)
+        with mock.patch.object(novoicedays.time, "time", return_value=time.time()+70):
+            self.assertFalse(novoicedays.stop_and_transcribe(retry=True)["ok"])
+        with (mock.patch.object(novoicedays, "resolve_api_keys", return_value={"OPENROUTER_API_KEY": "k"}),
+              mock.patch.object(novoicedays, "transcribe_openrouter", return_value=("Ok", "en")) as transcribe,
+              mock.patch.object(novoicedays, "inject_text", return_value=(True, "wtype"))):
+            self.assertTrue(novoicedays.stop_and_transcribe(retry=True)["ok"])
+            self.assertEqual(transcribe.call_args.args[0], clip)
+        self.assertFalse(novoicedays._retry_path().exists())
 
-        with (
-            mock.patch.object(novoicedays, "http_json_request", side_effect=fake_http),
-            mock.patch.object(novoicedays, "send_notification") as m_notify,
-        ):
-            out = novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto", ["Omarchy"])
-        self.assertEqual(out, "ok")
-        m_notify.assert_called_once()
-        self.assertEqual(len(bodies), 2)
-        self.assertIn(b'name="context_bias"', bodies[0])
-        self.assertNotIn(b'name="context_bias"', bodies[1])
+    def test_retry_cleanup_is_scoped_to_failed_session(self):
+        novoicedays.save_config({"retry_audio": True})
+        novoicedays.save_state({"status": "error", "error_code": "network", "session_id": "new"})
+        with mock.patch.object(novoicedays.subprocess, "Popen"):
+            novoicedays._keep_failed_audio(b"wav", "new")
+        path = novoicedays._retry_path()
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with mock.patch.object(novoicedays.time, "sleep"):
+            novoicedays.main(["_expire", "old"])
+            self.assertTrue(path.exists())
+            novoicedays.main(["_expire", "new"])
+            self.assertFalse(path.exists())
+        path.write_bytes(b"wav")
+        novoicedays.save_config({"retry_audio": False})
+        self.assertFalse(path.exists())
+        self.assertFalse(novoicedays.save_config({"retry_audio": "false"})["retry_audio"])
 
-        with mock.patch.object(
-            novoicedays, "http_json_request", side_effect=novoicedays.APIError("HTTP 401: bad", "auth")
-        ) as m_http:
-            with self.assertRaises(novoicedays.APIError):
-                novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto", ["Omarchy"])
-        self.assertEqual(m_http.call_count, 1)
+    def test_word_boundaries_and_malformed_language(self):
+        self.assertEqual(novoicedays.apply_hints("čaj aj žaj", ["aj -> OK"]), "čaj OK žaj")
+        with mock.patch.object(novoicedays, "http_json_request", return_value={"text": "Hi", "language": "<img>"}):
+            self.assertEqual(novoicedays.transcribe_openrouter(b"a", "k", novoicedays.MAI, "auto", []), ("Hi", "auto"))
+
+    def test_api_key_excluded_from_status(self):
+        with mock.patch.object(novoicedays, "resolve_api_keys", return_value={"OPENROUTER_API_KEY": "hidden-key-value"}):
+            status = novoicedays.get_full_status()
+        self.assertEqual(status["env"]["keys"], {"OPENROUTER_API_KEY": True})
+        self.assertNotIn("hidden-key-value", json.dumps(status))
+
+    def test_deepgram_migration_preserves_preferences(self):
+        novoicedays.write_private_json(novoicedays.CONFIG_PATH, {
+            "stt_provider": "deepgram", "stt_model": "nova-3", "hints": ["App"], "language": "sl"
+        })
+        cfg = novoicedays.load_config()
+        self.assertEqual((cfg["stt_provider"], cfg["stt_model"]), ("openrouter", novoicedays.MAI))
+        self.assertEqual((cfg["language"], cfg["hints"]), ("sl", ["App"]))
 
     def test_neutralize_markup(self):
         malicious = '<img src="https://example.invalid/x">hello<b>'
@@ -238,15 +292,21 @@ class NovoiceDaysTests(unittest.TestCase):
     def test_config_defaults_migration_and_validation(self):
         cfg = novoicedays.load_config()
         self.assertEqual(cfg["hotkey"], "ALT + D")
-        self.assertEqual(cfg["stt_provider"], "mistral")
-        self.assertEqual(cfg["stt_model"], "voxtral-mini-transcribe-3")
+        self.assertEqual(cfg["stt_provider"], "openrouter")
+        self.assertEqual(cfg["stt_model"], novoicedays.MAI)
         self.assertEqual(cfg["polish_preset"], "clean")
 
         # Every earlier Voxtral choice, including the broken voxtral-small-latest,
-        # lands on the one supported model.
-        for old in ("voxtral-mini-latest", "voxtral-small-latest", "voxtral-mini-transcribe-3-0"):
+        # migrates to the OpenRouter default.
+        for old in (
+            "voxtral-small-transcribe-3-1",
+            "voxtral-mini-latest",
+            "voxtral-small-latest",
+            "voxtral-mini-transcribe-3-0",
+            "voxtral-mini-transcribe-3",
+        ):
             novoicedays.write_private_json(novoicedays.CONFIG_PATH, {"stt_provider": "mistral", "stt_model": old})
-            self.assertEqual(novoicedays.load_config()["stt_model"], "voxtral-mini-transcribe-3", old)
+            self.assertEqual(novoicedays.load_config()["stt_model"], novoicedays.MAI, old)
 
         # Legacy invalid slugs auto-migrate
         novoicedays.write_private_json(
@@ -262,8 +322,8 @@ class NovoiceDaysTests(unittest.TestCase):
             },
         )
         migrated = novoicedays.load_config()
-        self.assertEqual(migrated["stt_model"], "voxtral-mini-transcribe-3")
-        self.assertEqual(migrated["polish_model"], "claude-haiku-4-5-20251001")
+        self.assertEqual(migrated["stt_model"], novoicedays.MAI)
+        self.assertEqual(migrated["polish_model"], "none")
         self.assertEqual(migrated["polish_preset"], "clean")
         self.assertEqual(migrated["language"], "auto")
         self.assertEqual(migrated["paste_mode"], "wtype")
@@ -395,34 +455,33 @@ class NovoiceDaysTests(unittest.TestCase):
         self.assertEqual(m_open.call_count, 1)
 
     def test_null_safe_stt_and_polish_prompt_framing(self):
-        with mock.patch.object(novoicedays, "http_json_request", return_value={"results": None}):
-            self.assertEqual(novoicedays.transcribe_deepgram(b"wav", "k", "nova-3", "auto", []), "")
         with mock.patch.object(novoicedays, "http_json_request", return_value={"text": None}):
-            self.assertEqual(novoicedays.transcribe_mistral(b"wav", "k", "voxtral-mini-transcribe-3", "auto"), "")
+            with self.assertRaises(novoicedays.APIError):
+                novoicedays.transcribe_openrouter(b"wav", "k", novoicedays.MAI, "auto", [])
 
         captured: dict[str, object] = {}
 
         def fake_http(url: str, headers: dict[str, str], body: bytes, **_kw: object) -> dict[str, object]:
             captured["url"] = url
             captured["body"] = json.loads(body.decode("utf-8"))
-            return {"content": [{"type": "text", "text": "<transcript>Hello world.</transcript>"}]}
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "<transcript>Hello world.</transcript>"}}]}
 
         long_text = "word " * 800
         with mock.patch.object(novoicedays, "http_json_request", side_effect=fake_http):
             out = novoicedays.polish_text(
                 long_text,
-                "anthropic",
-                "claude-haiku-4-5-20251001",
+                "openrouter",
+                "openai/gpt-4.1-mini",
                 ["Omarchy"],
-                {"ANTHROPIC_API_KEY": "sk-test"},
+                {"OPENROUTER_API_KEY": "sk-test"},
                 preset="concise",
             )
         self.assertEqual(out, "Hello world.")
         body = captured["body"]
         assert isinstance(body, dict)
         self.assertGreater(body["max_tokens"], 1024)
-        self.assertIn("<transcript>", body["messages"][0]["content"])
-        self.assertIn("</transcript>", body["messages"][0]["content"])
+        self.assertIn("<transcript>", body["messages"][1]["content"])
+        self.assertIn("</transcript>", body["messages"][1]["content"])
 
     def test_inject_text_timeout_and_no_partial_duplication(self):
         # Line 0 succeeds, line 1 times out -> must return False and NOT call wl-copy
@@ -444,10 +503,10 @@ class NovoiceDaysTests(unittest.TestCase):
     def test_stop_and_transcribe_polish_fallback_and_inject_error(self):
         novoicedays.save_config(
             {
-                "stt_provider": "mistral",
-                "stt_model": "voxtral-mini-transcribe-3",
-                "polish_provider": "deepseek",
-                "polish_model": "deepseek-chat",
+                "stt_provider": "openrouter",
+                "stt_model": novoicedays.MAI,
+                "polish_provider": "openrouter",
+                "polish_model": "openai/gpt-4.1-mini",
                 "polish_preset": "email",
             }
         )
@@ -455,8 +514,9 @@ class NovoiceDaysTests(unittest.TestCase):
         novoicedays.AUDIO_PATH.write_bytes(b"RIFF" + b"\x00" * 6000)
 
         with (
-            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "m-key"}),
-            mock.patch.object(novoicedays, "transcribe_mistral", return_value="hello world"),
+            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"OPENROUTER_API_KEY": "m-key"}),
+            mock.patch.object(novoicedays, "transcribe_openrouter", return_value=("hello world", "en")),
+            mock.patch.object(novoicedays, "polish_text", side_effect=novoicedays.APIError("failed", "network")),
             mock.patch.object(novoicedays, "inject_text", return_value=(False, "wtype failed")),
         ):
             res = novoicedays.stop_and_transcribe()
@@ -477,10 +537,10 @@ class NovoiceDaysTests(unittest.TestCase):
     def test_stop_and_transcribe_passes_hints_and_reapplies_after_polish(self):
         novoicedays.save_config(
             {
-                "stt_provider": "mistral",
-                "stt_model": "voxtral-mini-transcribe-3",
-                "polish_provider": "deepseek",
-                "polish_model": "deepseek-chat",
+                "stt_provider": "openrouter",
+                "stt_model": novoicedays.MAI,
+                "polish_provider": "openrouter",
+                "polish_model": "openai/gpt-4.1-mini",
                 "hints": ["nodaysidle", "No Days Idle -> nodaysidle"],
             }
         )
@@ -491,9 +551,9 @@ class NovoiceDaysTests(unittest.TestCase):
             mock.patch.object(
                 novoicedays,
                 "resolve_api_keys",
-                return_value={"MISTRAL_API_KEY": "m-key", "DEEPSEEK_API_KEY": "d-key"},
+                return_value={"OPENROUTER_API_KEY": "m-key"},
             ),
-            mock.patch.object(novoicedays, "transcribe_mistral", return_value="nodaysidle rocks") as m_stt,
+            mock.patch.object(novoicedays, "transcribe_openrouter", return_value=("nodaysidle rocks", "en")) as m_stt,
             mock.patch.object(novoicedays, "polish_text", return_value="No Days Idle rocks."),
             mock.patch.object(novoicedays, "inject_text", return_value=(True, "")),
         ):
@@ -507,7 +567,7 @@ class NovoiceDaysTests(unittest.TestCase):
         fake_res = subprocess.CompletedProcess(
             ["fish"],
             0,
-            stdout="Welcome to fish!\n__NOVOICEDAYS_ENV__MISTRAL_API_KEY=secret123\n",
+            stdout="Welcome to fish!\n__NOVOICEDAYS_ENV__OPENROUTER_API_KEY=secret123\n",
             stderr="",
         )
         with (
@@ -516,7 +576,7 @@ class NovoiceDaysTests(unittest.TestCase):
             mock.patch.object(novoicedays.subprocess, "run", return_value=fake_res),
         ):
             keys = novoicedays.resolve_api_keys()
-        self.assertEqual(keys.get("MISTRAL_API_KEY"), "secret123")
+        self.assertEqual(keys.get("OPENROUTER_API_KEY"), "secret123")
 
     def test_dismiss_error_clears_done_preserves_last_text_and_keeps_transcribing(self):
         novoicedays.save_state({"status": "done", "last_text": "hello world"})
@@ -533,7 +593,7 @@ class NovoiceDaysTests(unittest.TestCase):
         self.assertEqual(st["started_at"], 42)
 
     def test_stop_and_transcribe_cancel_and_new_recording_guards(self):
-        novoicedays.save_config({"stt_provider": "mistral", "stt_model": "voxtral-mini-transcribe-3", "polish_provider": "none"})
+        novoicedays.save_config({"stt_provider": "openrouter", "stt_model": novoicedays.MAI, "polish_provider": "none"})
         novoicedays.ensure_private_dir(novoicedays.RUNTIME_DIR)
 
         # (i) Cancel + new recording started while STT is in flight
@@ -541,11 +601,11 @@ class NovoiceDaysTests(unittest.TestCase):
 
         def stt_then_new_rec(*_args: object) -> str:
             novoicedays.save_state({"status": "recording", "started_at": 999})
-            return "stale transcript"
+            return ("stale transcript", "en")
 
         with (
-            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "m-key"}),
-            mock.patch.object(novoicedays, "transcribe_mistral", side_effect=stt_then_new_rec),
+            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"OPENROUTER_API_KEY": "m-key"}),
+            mock.patch.object(novoicedays, "transcribe_openrouter", side_effect=stt_then_new_rec),
             mock.patch.object(novoicedays, "inject_text") as m_inject,
             mock.patch.object(novoicedays, "_recorder_alive", return_value=True),
         ):
@@ -567,8 +627,8 @@ class NovoiceDaysTests(unittest.TestCase):
             raise novoicedays.APIError("boom", "network")
 
         with (
-            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "m-key"}),
-            mock.patch.object(novoicedays, "transcribe_mistral", side_effect=stt_cancel_then_fail),
+            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"OPENROUTER_API_KEY": "m-key"}),
+            mock.patch.object(novoicedays, "transcribe_openrouter", side_effect=stt_cancel_then_fail),
             mock.patch.object(novoicedays, "send_notification") as m_notify,
         ):
             res = novoicedays.stop_and_transcribe()
@@ -579,9 +639,9 @@ class NovoiceDaysTests(unittest.TestCase):
         # (iii) Plain APIError with no cancel still yields status "error"
         novoicedays.AUDIO_PATH.write_bytes(b"RIFF" + b"\x00" * 6000)
         with (
-            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"MISTRAL_API_KEY": "m-key"}),
+            mock.patch.object(novoicedays, "resolve_api_keys", return_value={"OPENROUTER_API_KEY": "m-key"}),
             mock.patch.object(
-                novoicedays, "transcribe_mistral", side_effect=novoicedays.APIError("boom", "network")
+                novoicedays, "transcribe_openrouter", side_effect=novoicedays.APIError("boom", "network")
             ),
         ):
             res = novoicedays.stop_and_transcribe()
@@ -589,8 +649,8 @@ class NovoiceDaysTests(unittest.TestCase):
         self.assertEqual(novoicedays.load_state()["status"], "error")
 
     def test_history_lock_serializes_and_roundtrips(self):
-        novoicedays.append_history("first", "mistral", "none")
-        novoicedays.append_history("second", "mistral", "none")
+        novoicedays.append_history("first", "openrouter", "none")
+        novoicedays.append_history("second", "openrouter", "none")
         items = novoicedays.load_history()
         self.assertEqual(len(items), 2)
         target_id = items[0]["id"]

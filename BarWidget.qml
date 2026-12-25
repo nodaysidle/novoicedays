@@ -14,15 +14,13 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   property bool popupOpen: false
-  property string activeTab: "history" // history | pipeline | keys
+  property string activeTab: "history" // history | vocabulary | settings
 
   property string dictationStatus: "idle" // idle | recording | transcribing | polishing | done | error
   property int recordingStartedAt: 0
   property int elapsedSeconds: 0
-  property string stageProvider: ""
   property string polishPreset: "clean"
   property string deliveryMethod: ""
-  property string lastText: ""
   property string errorMessage: ""
   property string errorCode: "none"
   property string hotkeyFeedback: ""
@@ -35,8 +33,10 @@ BarWidget {
 
   property var cfg: ({
     setup_completed: false,
-    stt_provider: "mistral",
-    stt_model: "voxtral-mini-transcribe-3",
+    stt_provider: "openrouter",
+    stt_model: "microsoft/mai-transcribe-2.5",
+    transcribe_style: "clean",
+    retry_audio: false,
     polish_provider: "none",
     polish_model: "none",
     polish_preset: "clean",
@@ -52,35 +52,16 @@ BarWidget {
     recorder: true,
     wtype: true,
     wl_copy: true,
-    keys: {
-      MISTRAL_API_KEY: false,
-      DEEPGRAM_API_KEY: false,
-      ANTHROPIC_API_KEY: false,
-      DEEPSEEK_API_KEY: false
-    },
+    keys: { OPENROUTER_API_KEY: false },
     ready: false
   })
 
   property var historyItems: []
-  property var modelsCatalog: ({
-    stt: {
-      mistral: [
-        { value: "voxtral-mini-transcribe-3", label: "Voxtral Mini Transcribe 3" }
-      ],
-      deepgram: [
-        { value: "nova-3", label: "Nova-3" },
-        { value: "nova-2", label: "Nova-2" }
-      ]
-    },
-    polish: {
-      none: [{ value: "none", label: "Off" }],
-      anthropic: [
-        { value: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5 (Fast)" },
-        { value: "claude-sonnet-4-5-20250929", label: "Claude Sonnet 4.5" }
-      ],
-      deepseek: [{ value: "deepseek-chat", label: "DeepSeek Chat (Fast)" }]
-    }
-  })
+  property var modelsCatalog: ({stt: {openrouter: []}})
+  readonly property var models: modelsCatalog.stt.openrouter || []
+  readonly property var currentModel: models.find(m => m.value === cfg.stt_model) || {}
+  property bool canRetry: false
+  readonly property bool controlsEnabled: statusLoaded && !isBusy && !isRecording && !startPending
 
   readonly property string scriptPath: Qt.resolvedUrl("novoicedays.py").toString().replace(/^file:\/\//, "")
   property bool statusLoaded: false
@@ -92,7 +73,7 @@ BarWidget {
   readonly property bool isDone: dictationStatus === "done"
   readonly property bool isError: dictationStatus === "error"
   readonly property bool polishActive: (cfg && cfg.polish_provider && cfg.polish_provider !== "none") ? true : false
-  readonly property bool anyTextInputFocused: pipelineTab.textInputFocused || hotkeyKeysTab.textInputFocused
+  readonly property bool anyTextInputFocused: vocabularyTab.textInputFocused || settingsTab.textInputFocused
 
   function computeIsPrimary() {
     if (!bar || typeof bar.moduleWidgets !== "function") return true
@@ -128,14 +109,6 @@ BarWidget {
     return m + ":" + (rem < 10 ? "0" + rem : String(rem))
   }
 
-  function providerDisplayName(code) {
-    if (code === "mistral") return strings.t("provider.mistral")
-    if (code === "deepgram") return strings.t("provider.deepgram")
-    if (code === "deepseek") return strings.t("provider.deepseek")
-    if (code === "anthropic") return strings.t("provider.anthropic")
-    return ""
-  }
-
   function presetDisplayName(code) {
     if (code === "concise") return strings.t("preset.concise")
     if (code === "email") return strings.t("preset.email")
@@ -148,11 +121,11 @@ BarWidget {
       return neutralizeMarkup(strings.t("tooltip.recording").arg(formatDuration(elapsedSeconds)))
     }
     if (isTranscribing) {
-      var sttName = providerDisplayName(stageProvider || cfg.stt_provider) || strings.t("provider.mistral")
+      var sttName = currentModel.label || "OpenRouter"
       return neutralizeMarkup(strings.t("tooltip.transcribing").arg(sttName))
     }
     if (isPolishing) {
-      var polName = providerDisplayName(stageProvider || cfg.polish_provider) || strings.t("section.quick_polish")
+      var polName = "OpenRouter"
       var preName = presetDisplayName(polishPreset || cfg.polish_preset)
       return neutralizeMarkup(strings.t("tooltip.polishing").arg(polName).arg(preName))
     }
@@ -163,12 +136,6 @@ BarWidget {
       return neutralizeMarkup(strings.t("tooltip.setup"))
     }
     return neutralizeMarkup(strings.t("tooltip.idle").arg(cfg.hotkey || "ALT + D"))
-  }
-
-  function polishModelOptionsFor(provider) {
-    var map = modelsCatalog && modelsCatalog.polish ? modelsCatalog.polish : null
-    if (map && map[provider]) return map[provider]
-    return [{ value: "none", label: strings.t("provider.none") }]
   }
 
   // A refresh that arrives mid-read is queued, not dropped: the state can change
@@ -208,14 +175,6 @@ BarWidget {
     })
   }
 
-  function selectPolishProvider(provider) {
-    var models = polishModelOptionsFor(provider)
-    updateConfig({
-      polish_provider: provider,
-      polish_model: models && models.length > 0 ? models[0].value : "none"
-    })
-  }
-
   function applyHotkey(hk) {
     hotkeyFeedback = ""
     hotkeyFeedbackError = false
@@ -233,15 +192,16 @@ BarWidget {
     })
   }
 
-  function toggleDictation() {
-    if (isRecording) {
+  function toggleDictation(retry = false) {
+    if (isRecording || (retry && canRetry && !isBusy)) {
       if (stopPending || stopProc.running) return
       stopPending = true
       dictationStatus = "transcribing"
-      stageProvider = (cfg && cfg.stt_provider) ? String(cfg.stt_provider) : "mistral"
-      stopProc.command = ["python3", root.scriptPath, "stop"]
+      root.close()
+      errorMessage = ""
+      stopProc.command = ["python3", root.scriptPath, retry ? "retry" : "stop"]
       stopProc.running = true
-    } else if (!isBusy && !startPending) {
+    } else if (!retry && !isBusy && !startPending) {
       startPending = true
       errorMessage = ""
       errorCode = "none"
@@ -294,6 +254,13 @@ BarWidget {
   ShellIpc {
     target: "arch.novoicedays"
     function refreshState() { root.broadcast("refreshStatus") }
+    function status(): string {
+      return JSON.stringify({
+        ready: root.statusLoaded && root.envInfo.ready,
+        model: root.cfg.stt_model, language: root.cfg.language,
+        state: root.dictationStatus, popup: root.popupOpen
+      })
+    }
     function toggle() { root.toggleDictation() }
     function cancel() { root.cancelDictation() }
     function cyclePolish() { root.cyclePolish() }
@@ -314,6 +281,7 @@ BarWidget {
       onStreamFinished: {
         try {
           var data = JSON.parse(this.text)
+          root.canRetry = !!data.can_retry
           if (data.config) root.assignIfChanged("cfg", data.config)
           if (data.env) root.assignIfChanged("envInfo", data.env)
           if (data.history) root.assignIfChanged("historyItems", data.history)
@@ -321,10 +289,8 @@ BarWidget {
           if (data.state) {
             root.dictationStatus = data.state.status || "idle"
             root.recordingStartedAt = data.state.started_at || 0
-            root.stageProvider = data.state.stage_provider || ""
             root.polishPreset = data.state.polish_preset || (root.cfg.polish_preset || "clean")
             root.deliveryMethod = data.state.delivery_method || ""
-            root.lastText = data.state.last_text || ""
             root.errorMessage = data.state.error || ""
             root.errorCode = data.state.error_code || "none"
             if (root.dictationStatus === "recording" && root.recordingStartedAt > 0) {
@@ -332,6 +298,7 @@ BarWidget {
             } else {
               root.elapsedSeconds = 0
             }
+            if (root.isTranscribing && root.popupOpen) root.close()
             if (root.dictationStatus === "done") {
               doneResetTimer.restart()
             } else {
@@ -339,8 +306,7 @@ BarWidget {
             }
           }
           root.statusLoaded = true
-          pipelineTab.syncFieldsFromConfig()
-          hotkeyKeysTab.syncFieldsFromConfig()
+          settingsTab.syncFieldsFromConfig()
         } catch (e) {}
       }
     }
@@ -505,6 +471,7 @@ BarWidget {
     dictationStatus: root.dictationStatus
     deliveryMethod: root.deliveryMethod
     errorMessage: root.errorMessage
+    language: root.cfg.language || "auto"
     micLevel: root.micLevel
     strings: strings
   }
@@ -525,8 +492,10 @@ BarWidget {
       focus: root.popupOpen
 
       Keys.onEscapePressed: function(event) {
-        if (root.isRecording) {
+        if (root.isRecording || root.isBusy) {
           root.cancelDictation()
+        } else if (root.activeTab === "vocabulary" && vocabularyTab.editing) {
+          vocabularyTab.reset()
         } else {
           root.close()
         }
@@ -539,10 +508,10 @@ BarWidget {
           root.activeTab = "history"
           event.accepted = true
         } else if (event.key === Qt.Key_2) {
-          root.activeTab = "pipeline"
+          root.activeTab = "vocabulary"
           event.accepted = true
         } else if (event.key === Qt.Key_3) {
-          root.activeTab = "keys"
+          root.activeTab = "settings"
           event.accepted = true
         }
       }
@@ -617,8 +586,10 @@ BarWidget {
           Button {
             focusable: true
             bordered: true
-            enabled: !root.isBusy
-            opacity: root.isBusy ? 0.5 : 1.0
+            enabled: root.isRecording || (root.controlsEnabled && !root.needsSetup)
+            opacity: enabled ? 1 : 0.5
+            background: Commons.Color.accent
+            foreground: hot || activeFocus || root.isRecording ? Commons.Color.popups.text : Commons.Color.popups.background
             active: root.isRecording
             accent: root.isRecording ? Commons.Color.urgent : Commons.Color.accent
             fontSize: Style.font.caption
@@ -638,54 +609,71 @@ BarWidget {
           strings: strings
           onCopyExportSnippet: function(snippet) { root.copySnippet(snippet) }
           onRecheckEnvironment: root.refreshStatus()
-          onRetryDictation: root.toggleDictation()
-          onOpenKeysTab: root.activeTab = "keys"
+          canRetry: root.canRetry
+          onRetryDictation: root.toggleDictation(root.canRetry)
+          onOpenKeysTab: root.activeTab = "settings"
           onDismissError: root.dismissError()
         }
 
-        // Always-visible Quick Polish & Preset Strip
-        QuickPolishStrip {
-          Layout.fillWidth: true
-          cfg: root.cfg
-          envInfo: root.envInfo
-          strings: strings
-          onSelectProvider: function(provider) { root.selectPolishProvider(provider) }
-          onSelectPreset: function(preset) { root.updateConfig({ polish_preset: preset }) }
-          onOpenKeysTab: root.activeTab = "keys"
-        }
-
-        PanelSeparator { Layout.fillWidth: true }
-
-        // Segmented Tab Bar (1 / 2 / 3 keyboard shortcuts)
         RowLayout {
           Layout.fillWidth: true
+          enabled: root.controlsEnabled
           spacing: Style.space(4)
-
-          Button {
-            Layout.fillWidth: true
-            focusable: true
-            bordered: true
-            selected: root.activeTab === "history"
-            text: strings.t("tab.history")
-            onClicked: root.activeTab = "history"
+          Repeater {
+            model: ["auto", "en", "it", "sl"]
+            Button {
+              required property string modelData
+              Layout.fillWidth: true
+              Layout.preferredWidth: 1
+              focusable: true
+              background: Qt.alpha(Commons.Color.popups.text, 0.045)
+              selected: modelData === root.cfg.language
+              text: modelData === "auto" ? strings.t("lang.auto") : modelData.toUpperCase()
+              onClicked: root.updateConfig({language: modelData})
+            }
           }
+        }
 
-          Button {
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(10)
+          Dropdown {
             Layout.fillWidth: true
-            focusable: true
-            bordered: true
-            selected: root.activeTab === "pipeline"
-            text: strings.t("tab.pipeline")
-            onClicked: root.activeTab = "pipeline"
+            enabled: root.controlsEnabled
+            options: root.models
+            value: root.cfg.stt_model
+            onChanged: value => root.updateConfig({stt_model: value})
           }
+          Text {
+            textFormat: Text.PlainText
+            text: root.currentModel.rate || ""
+            color: Commons.Color.muted
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
 
-          Button {
-            Layout.fillWidth: true
-            focusable: true
-            bordered: true
-            selected: root.activeTab === "keys"
-            text: strings.t("tab.keys")
-            onClicked: root.activeTab = "keys"
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(5)
+          Repeater {
+            model: ["history", "vocabulary", "settings"]
+            Button {
+              required property string modelData
+              Layout.fillWidth: true
+              focusable: true
+              foreground: root.activeTab === modelData ? Commons.Color.accent : Commons.Color.popups.text
+              Rectangle {
+                anchors.bottom: parent.bottom
+                width: parent.width
+                height: Style.space(1)
+                color: Commons.Color.accent
+                visible: root.activeTab === parent.modelData
+              }
+              text: strings.t("tab." + modelData)
+              fontSize: Style.font.caption
+              onClicked: root.activeTab = modelData
+            }
           }
         }
 
@@ -698,7 +686,11 @@ BarWidget {
           cfg: root.cfg
           historyItems: root.historyItems
           strings: strings
-          onToggleHistoryEnabled: function(enabled) { root.updateConfig({ history_enabled: enabled }) }
+          models: root.models
+          onCorrect: function(item) {
+            root.activeTab = "vocabulary"
+            vocabularyTab.startCorrection(item)
+          }
           onClearHistory: root.runBackend(["clear-history"], function() { root.broadcast("refreshStatus") })
           onCopyHistoryItem: function(historyId) {
             root.runBackend(["copy-text", "--history-id", historyId], null)
@@ -712,24 +704,35 @@ BarWidget {
           }
         }
 
-        // Tab 2: Pipeline (STT, Polish Model, Language, Voice Commands, Hints)
-        PipelineTab {
-          id: pipelineTab
-          visible: root.activeTab === "pipeline"
+        VocabularyTab {
+          id: vocabularyTab
+          visible: root.activeTab === "vocabulary"
           Layout.fillWidth: true
           Layout.fillHeight: true
-          Layout.preferredHeight: Math.min(Style.space(350), implicitHeight)
+          Layout.preferredHeight: Style.space(310)
           cfg: root.cfg
-          envInfo: root.envInfo
-          modelsCatalog: root.modelsCatalog
           strings: strings
-          onUpdateConfig: function(updates) { root.updateConfig(updates) }
+          onRemoveHint: function(hint) {
+            root.updateConfig({hints: root.cfg.hints.filter(h => h !== hint)})
+          }
+          onRemember: function(heard, preferred, itemId) {
+            root.runBackend(["remember", "--", heard, preferred, itemId], function(res) {
+              vocabularyTab.saving = false
+              if (!res || !res.ok) {
+                vocabularyTab.error = res && res.error || strings.t("vocab.error")
+                return
+              }
+              root.cfg = res.config
+              vocabularyTab.reset()
+              if (itemId) root.activeTab = "history"
+              root.broadcast("refreshStatus")
+            })
+          }
         }
 
-        // Tab 3: Hotkey & Keys
-        HotkeyKeysTab {
-          id: hotkeyKeysTab
-          visible: root.activeTab === "keys"
+        SettingsTab {
+          id: settingsTab
+          visible: root.activeTab === "settings"
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.preferredHeight: Math.min(Style.space(350), implicitHeight)
@@ -742,6 +745,28 @@ BarWidget {
           onUpdateConfig: function(updates) { root.updateConfig(updates) }
           onCopyExportSnippet: function(snippet) { root.copySnippet(snippet) }
           onRecheckEnvironment: root.refreshStatus()
+        }
+
+        PanelSeparator { Layout.fillWidth: true }
+        RowLayout {
+          Layout.fillWidth: true
+          Text {
+            textFormat: Text.PlainText
+            text: (root.envInfo.keys.OPENROUTER_API_KEY ? "● " : "○ ") + "OpenRouter"
+            color: root.envInfo.keys.OPENROUTER_API_KEY ? Commons.Color.accent : Commons.Color.warning
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+          Text {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignRight
+            elide: Text.ElideLeft
+            textFormat: Text.PlainText
+            text: strings.t("label.hold").arg(root.cfg.hotkey)
+            color: Commons.Color.muted
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
         }
       }
     }

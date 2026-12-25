@@ -11,6 +11,7 @@ import qs.Ui
 // and leaves almost at once; an error widens it to say what went wrong.
 OverlayWindow {
   id: overlay
+  required property string language
 
   required property var bar
   required property int barSize
@@ -227,6 +228,16 @@ OverlayWindow {
       visible: overlay.isRecording && !overlay.micMutedHint
       anchors.centerIn: parent
       spacing: Style.space(9)
+
+      Text {
+        visible: overlay.language !== "auto"
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: overlay.language.toUpperCase()
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        color: Commons.Color.popups.text
+      }
 
       Item {
         width: Style.space(8)
